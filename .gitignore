@@ -11,3 +11,11 @@ evidence/
 .m2/
 .local/
 data/media/
+# Private interview & resume preparation notes (kept locally only)
+docs/resume/
+docs/interview/
+docs/reference/
+docs/learning/*面试*.md
+docs/history/workspace/
+docs/history/cache-seckill/*面试*.md
+

@@ -126,7 +126,7 @@ sequenceDiagram
 | 模块 | 实现机制 | 关键代码 / 文档 |
 | :--- | :--- | :--- |
 | **多级缓存与热点治理** | Caffeine → Redis → MySQL 多级缓存；Bloom Filter 过滤无效 ID 缓解穿透；逻辑过期 + 互斥锁重建缓解击穿；失效通知与有界回源保障一致性 | `ShopCache` · `ShopBloom` · [百万级缓存压测](docs/verification/2026-10-30-cache-million/README.md) |
-| **高并发防超卖与一人一单** | Redis Lua 原子预扣与限购校验 + MySQL 条件扣减（`available > 0`）+ `(activity_id, user_id)` 唯一约束；恢复 `epoch` 防止旧请求穿过库存重建 | `Admission` · `Trading` · [库存一致性说明](docs/interview/02-库存一致性-面试学习稿.md) |
+| **高并发防超卖与一人一单** | Redis Lua 原子预扣与限购校验 + MySQL 条件扣减（`available > 0`）+ `(activity_id, user_id)` 唯一约束；恢复 `epoch` 防止旧请求穿过库存重建 | `Admission` · `Trading` · [完整联调与复现](docs/learning/08-完整联调与复现.md) |
 | **RocketMQ 异步建单与 Outbox** | MySQL 请求表与 `ux_outbox` 同事务提交；`Delivery` 有界窗口 + 租约领取 + 指数退避重试；仅 `SEND_OK` 标记已发；消费端幂等、毒消息持久化落 `ux_mq_poison` | `Delivery` · `RocketMessageBus` · [RocketMQ 改造与验收](docs/engineering/RocketMQ迁移与验收.md) |
 | **延迟关单与模拟支付退款** | RocketMQ 5.3.2 绝对时间延迟消息触发 + MySQL `ux_close_task` 定时兜底；CAS 条件更新解决支付/关单并发；模拟支付重复回调去重、双渠道多扣与关单后迟到付款自动退款 | `DelayedClose` · `Payments` · `PaymentApi` · [支付与关单说明](docs/learning/06-延迟关单与模拟支付.md) |
 | **订单查询扩展与分库分表** | 默认单库异步投影至按用户路由的 **32 张查询表**（版本号防乱序 + 定时核对修复）；可选 `-Psharding` 启用跨实例历史库或 **CORE32 主交易模式（4 库 × 8 表）** | `OrderProjection` · `core32.*` · [核心业务分库分表](docs/learning/09-核心业务分库分表-按参考文档学习.md) |
