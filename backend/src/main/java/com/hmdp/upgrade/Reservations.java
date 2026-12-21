@@ -106,9 +106,11 @@ public class Reservations {
     String recover(long activity,long actor) { return rebuild(activity,actor,false); }
     private String rebuild(long activity,long actor,boolean initial) {
         String epoch=tx.run(()->{
+            // Strict lock DAG order: ux_reservation_epoch (X) -> ux_activity (X) -> ux_request (X).
+            // Exclusive lock on ux_reservation_epoch drains and blocks all concurrent FOR SHARE accepts.
+            var previous=db.queryForList("SELECT epoch FROM ux_reservation_epoch WHERE activity_id=? FOR UPDATE",activity);
             var activities=db.queryForList("SELECT available FROM ux_activity WHERE id=? FOR UPDATE",activity);
             if(activities.isEmpty()) throw new Problem(404,"ACTIVITY_NOT_FOUND");
-            var previous=db.queryForList("SELECT epoch FROM ux_reservation_epoch WHERE activity_id=?",activity);
             if(initial && !previous.isEmpty()) return null;
             long count=db.queryForObject("SELECT COUNT(*) FROM ux_request WHERE activity_id=?",Long.class,activity);
             if(initial && count!=0) throw new Problem(409,"RESERVATION_RECOVERY_REQUIRED");

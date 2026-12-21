@@ -39,38 +39,79 @@ public class Api {
     public ResponseEntity<?> purchase(@RequestBody Purchase body,HttpServletRequest http) {
         return submit(body,user(http),false);
     }
-    private ResponseEntity<?> submit(Purchase body,long user,boolean sync) {
-        Reservations.Result reservation;
-        try { reservation=telemetry.measure(RESERVE,()->productionReservations.reserve(body.activityId(),user,body.requestId(),java.time.Instant.now().plusSeconds(5))); }
-        catch(org.springframework.dao.DataAccessException | Problem redisUnavailable) {
-            var replay=trading.existing(user,body.requestId(),body.activityId());
-            if(replay!=null) return response(replay);
-            if(redisUnavailable instanceof Problem problem) throw problem;
-            throw new Problem(503,"RESERVATION_UNAVAILABLE");
-        }
-        if(reservation.decision()==Reservations.Decision.ALREADY_PURCHASED) throw new Problem(409,"ALREADY_PURCHASED");
-        if(reservation.decision()==Reservations.Decision.SOLD_OUT) throw new Problem(409,"SOLD_OUT");
-        if(reservation.decision()==Reservations.Decision.REPLAY_RELEASED || reservation.decision()==Reservations.Decision.REPLAY_RESTORED) {
-            var replay=trading.existing(user,body.requestId(),body.activityId());
-            if(replay!=null) return response(replay);
-            throw new Problem(409,"REQUEST_TERMINAL");
-        }
-        try { telemetry.measure(ADMISSION,()->{gate.enter(user,body.activityId());return null;}); }
-        catch(RuntimeException rejected) {
-            if(reservation.newReservation()) try { productionReservations.releaseNow(body.activityId(),user,body.requestId(),reservation.epoch()); } catch(RuntimeException ignored) {}
+    private ResponseEntity<?> submit(Purchase body, long user, boolean sync) {
+        Trading.validate(body.requestId(), body.activityId());
+        try {
+            telemetry.measure(ADMISSION, () -> {
+                gate.enter(user, body.activityId());
+                return null;
+            });
+        } catch (Problem rejected) {
+            if ("ADMISSION_UNAVAILABLE".equals(rejected.code)) {
+                var replay = trading.existing(user, body.requestId(), body.activityId());
+                if (replay != null) {
+                    return response(replay);
+                }
+            }
             throw rejected;
         }
         try {
-            if(faults!=null) faults.hit("reserve-before-db");
-            var accepted=trading.acceptReserved(user,body.requestId(),body.activityId(),sync,reservation.epoch());
-            if(faults!=null) faults.hit("accept-before-response");
-            return response(accepted);
+            Reservations.Result reservation;
+            try {
+                reservation = telemetry.measure(
+                    RESERVE,
+                    () -> productionReservations.reserve(
+                        body.activityId(),
+                        user,
+                        body.requestId(),
+                        java.time.Instant.now().plusSeconds(5)
+                    )
+                );
+            } catch (org.springframework.dao.DataAccessException | Problem redisUnavailable) {
+                var replay = trading.existing(user, body.requestId(), body.activityId());
+                if (replay != null) {
+                    return response(replay);
+                }
+                if (redisUnavailable instanceof Problem problem) {
+                    throw problem;
+                }
+                throw new Problem(503, "RESERVATION_UNAVAILABLE");
+            }
+            if (reservation.decision() == Reservations.Decision.ALREADY_PURCHASED) {
+                throw new Problem(409, "ALREADY_PURCHASED");
+            }
+            if (reservation.decision() == Reservations.Decision.SOLD_OUT) {
+                throw new Problem(409, "SOLD_OUT");
+            }
+            if (reservation.decision() == Reservations.Decision.REPLAY_RELEASED
+                || reservation.decision() == Reservations.Decision.REPLAY_RESTORED) {
+                var replay = trading.existing(user, body.requestId(), body.activityId());
+                if (replay != null) {
+                    return response(replay);
+                }
+                throw new Problem(409, "REQUEST_TERMINAL");
+            }
+            try {
+                if (faults != null) {
+                    faults.hit("reserve-before-db");
+                }
+                var accepted = trading.acceptReserved(user, body.requestId(), body.activityId(), sync, reservation.epoch());
+                if (faults != null) {
+                    faults.hit("accept-before-response");
+                }
+                return response(accepted);
+            } catch (Problem rejected) {
+                if (reservation.newReservation()) {
+                    try {
+                        productionReservations.releaseNow(body.activityId(), user, body.requestId(), reservation.epoch());
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+                throw rejected;
+            }
+        } finally {
+            gate.leave();
         }
-        catch(Problem rejected) {
-            if(reservation.newReservation()) try { productionReservations.releaseNow(body.activityId(),user,body.requestId(),reservation.epoch()); } catch(RuntimeException ignored) {}
-            throw rejected;
-        }
-        finally { gate.leave(); }
     }
     private ResponseEntity<?> response(Trading.Request r) {
         return ResponseEntity.status(r.state().equals("ACCEPTED")?202:200).body(r);

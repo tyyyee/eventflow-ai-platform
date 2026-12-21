@@ -19,12 +19,13 @@ flowchart LR
         L2 -->|Bounded Fallback| DBRead[("MySQL 活动库")]
     end
 
-    subgraph TradePath["高并发交易链路：防超卖与异步建单"]
-        API --> Lua["Redis Lua 原子预扣 + 一人一单 + Epoch 校验"]
-        Lua --> AcceptTx["MySQL 本地事务: ux_request + ux_outbox"]
-        AcceptTx --> Relay["Outbox Relay (租约领取 + 退避重试)"]
+    subgraph TradePath["高并发交易链路：准入限流、防超卖与读写锁解耦"]
+        API --> Gate["前置准入层 (Semaphore + Redis 限流 + 250ms 内存积压采样)"]
+        Gate --> Lua["Redis Lua 原子预扣 + 一人一单 + Epoch 校验"]
+        Lua --> AcceptTx["MySQL 异步受理: epoch FOR SHARE + ux_request/ux_outbox"]
+        AcceptTx --> Relay["Outbox Relay (租约领取 + 4 并发窗口 + 退避重试)"]
         Relay --> MQOrder[["RocketMQ 5.3.2 建单 Topic"]]
-        MQOrder --> OrderConsumer["幂等建单消费 (条件扣库 + 联合唯一索引)"]
+        MQOrder --> OrderConsumer["幂等建单消费 (ux_activity FOR UPDATE + 条件扣库)"]
         OrderConsumer --> OrderTx["MySQL 事务: ux_order + ux_close_task + 补偿动作"]
     end
 
@@ -126,7 +127,7 @@ sequenceDiagram
 | 模块 | 实现机制 | 关键代码 / 文档 |
 | :--- | :--- | :--- |
 | **多级缓存与热点治理** | Caffeine → Redis → MySQL 多级缓存；Bloom Filter 过滤无效 ID 缓解穿透；逻辑过期 + 互斥锁重建缓解击穿；失效通知与有界回源保障一致性 | `ShopCache` · `ShopBloom` · [百万级缓存压测](docs/verification/2026-10-30-cache-million/README.md) |
-| **高并发防超卖与一人一单** | Redis Lua 原子预扣与限购校验 + MySQL 条件扣减（`available > 0`）+ `(activity_id, user_id)` 唯一约束；恢复 `epoch` 防止旧请求穿过库存重建 | `Admission` · `Trading` · [完整联调与复现](docs/learning/08-完整联调与复现.md) |
+| **高并发防超卖与热点锁解耦** | 前置 `Admission` 限流与 250ms 周期积压采样阻断拒绝流量反打；Redis Lua 原子预扣 + `ux_reservation_epoch FOR SHARE` 共享锁解耦异步受理与消费端 `ux_activity` 排他锁；`UNIQUE(user_id, request_key)` + `rebuild` 排他栅栏保障强一致 | `Admission` · `Trading` · `Reservations` · [热点锁与准入优化验收](docs/verification/2026-12-21-hotspot-lock-and-admission/README.md) |
 | **RocketMQ 异步建单与 Outbox** | MySQL 请求表与 `ux_outbox` 同事务提交；`Delivery` 有界窗口 + 租约领取 + 指数退避重试；仅 `SEND_OK` 标记已发；消费端幂等、毒消息持久化落 `ux_mq_poison` | `Delivery` · `RocketMessageBus` · [RocketMQ 改造与验收](docs/engineering/RocketMQ迁移与验收.md) |
 | **延迟关单与模拟支付退款** | RocketMQ 5.3.2 绝对时间延迟消息触发 + MySQL `ux_close_task` 定时兜底；CAS 条件更新解决支付/关单并发；模拟支付重复回调去重、双渠道多扣与关单后迟到付款自动退款 | `DelayedClose` · `Payments` · `PaymentApi` · [支付与关单说明](docs/learning/06-延迟关单与模拟支付.md) |
 | **订单查询扩展与分库分表** | 默认单库异步投影至按用户路由的 **32 张查询表**（版本号防乱序 + 定时核对修复）；可选 `-Psharding` 启用跨实例历史库或 **CORE32 主交易模式（4 库 × 8 表）** | `OrderProjection` · `core32.*` · [核心业务分库分表](docs/learning/09-核心业务分库分表-按参考文档学习.md) |
@@ -155,7 +156,17 @@ sequenceDiagram
 - **防穿透实测**：2,000 个无效 ID 探测请求中，Bloom Filter 直接拦截 **1,982 个（99.1%）**，全部返回 `404`。
 - **工程边界结论**：本地缓存收益高度依赖热点命中率；在完全均匀的 10,000 Key 访问下因命中率下降与异步刷新开销出现 QPS 回落，但错误数从 64 降至 0。
 
-### 2. 模拟支付、延迟关单与 Outbox 故障闭环验收
+### 2. 高并发抢票准入与热点行锁解耦对照实测
+
+最新瓶颈优化对照（2026-12-21，[验收报告](docs/verification/2026-12-21-hotspot-lock-and-admission/README.md)）：`HotspotOptimizationTest` 等 11 个核心测试类共 **70/70 项全通过（0 失败、0 错误、0 跳过）**。
+
+| 瓶颈对照实验 | 优化前基线 | 优化后实测 | 优化效果 |
+| :--- | ---: | ---: | :--- |
+| **限流拒绝流量反打**（200 请求，20 通过 / 180 触发 429） | Redis `reserve` 200 次、MySQL `releaseNow` 写 **360 行** | Redis `reserve` **20 次**、MySQL 写 **0 行** | **100% 消除被限流流量反打 Redis 库存与 MySQL 行锁** |
+| **准入层积压查询开销**（500 次通过请求） | **500 次**同步 `COUNT(*)` SQL | **1 次**（250ms 周期内存采样） | **热路径 SQL 减少 99.8%**，保留 fail-closed 保护 |
+| **异步受理 vs 消费端 `ux_activity` 行锁争抢**（消费持锁 300ms + 40 并发受理） | 持锁期间完成 **0/40**，耗时 **331 ms**，累计锁等 **2,293.3 ms** | 持锁期间完成 **40/40**，耗时 **43 ms**，活动锁等 **0.0 ms** | **`ux_reservation_epoch FOR SHARE` 读写锁解耦，耗时降 87.0%（7.7x）** |
+
+### 3. 模拟支付、延迟关单与 Outbox 故障闭环验收
 
 最新故障注入回归（2026-12-16，[验收报告](docs/verification/2026-12-16-payment-fault-closed-loop/README.md)）：`PaymentFaultClosedLoopTest` + `PaymentsTest` + `DeliveryErrorTest` + `DeliveryWindowTest` + `TradingTest` 共 **51/51 项全部通过（0 失败、0 错误、0 跳过）**。
 
@@ -169,7 +180,7 @@ sequenceDiagram
 | **Outbox 崩溃重发 + 消费 ACK 丢失** | Broker 故障退避 → `send-before-mark` 崩溃重发 → `commit-before-ack` 消费重投 | 经 3 次重复/重投消费仍仅 1 张订单、1 条关单任务，库存精确扣 1，不变量为 0 |
 | **真实 RocketMQ 5.3.2 回归与 JVM 强杀恢复** | 真实 MySQL 8 + Redis + RocketMQ 5.3.2 + 四库 CORE32（[2026-10-29 报告](docs/verification/2026-10-29-rocketmq/README.md)） | 完整回归 160 通过、四库专项 18 通过、11 组 HTTP 故障联调与 JVM 强杀重启恢复全部通过，不变量与错片数均为 0 |
 
-### 3. 订单主表分库分表（CORE32：4 库 × 8 表）存储拆分实测
+### 4. 订单主表分库分表（CORE32：4 库 × 8 表）存储拆分实测
 
 - 100 万条合成订单在单表与 4 库 × 8 表分片下的空间分布（详见 [容量测试明细](docs/verification/2026-10-27-core32-capacity/benchmark-table.md)）：
   - 单库单表：数据 + 索引 **283.31 MiB**（1,000,000 行）
@@ -214,8 +225,8 @@ docker compose --profile observability up -d --build  # Prometheus :29090, Grafa
 ## 测试命令
 
 ```bash
-# 运行模拟支付、延迟关单与 Outbox 故障闭环测试（无需外部中间件，H2 MySQL 模式）
-mvn -f backend/pom.xml -B -ntp test -Dtest='PaymentFaultClosedLoopTest,PaymentsTest,DeliveryErrorTest,DeliveryWindowTest,TradingTest'
+# 运行热点锁解耦、准入保护、模拟支付与 Outbox 全套核心故障测试（无需外部中间件，H2 MySQL 模式）
+mvn -f backend/pom.xml -B -ntp test -Dtest='HotspotOptimizationTest,TradingTest,PaymentsTest,PaymentFaultClosedLoopTest,DeliveryErrorTest,DeliveryWindowTest,WaitlistsTest,ReservationsPagingTest,ShopCacheTest,ShopBloomTest,CacheCircuitTest'
 
 # 运行全部后端单元测试（外部中间件集成测试自动按环境变量跳过）
 bash run.sh test
@@ -243,4 +254,4 @@ docs/            架构/工程文档、学习笔记与各轮完整验收证据�
 - [RocketMQ 异步建单与延迟关单改造说明](docs/engineering/RocketMQ迁移与验收.md)
 - [延迟关单、CAS 支付与退款补偿](docs/learning/06-延迟关单与模拟支付.md)
 - [订单查询分库分表](docs/learning/07-订单查询分库分表.md) · [核心业务分库分表（CORE32）](docs/learning/09-核心业务分库分表-按参考文档学习.md)
-- [百万级缓存压测报告](docs/verification/2026-10-30-cache-million/README.md) · [支付与 Outbox 故障闭环验收](docs/verification/2026-12-16-payment-fault-closed-loop/README.md)
+- [百万级缓存压测报告](docs/verification/2026-10-30-cache-million/README.md) · [热点锁与准入优化验收](docs/verification/2026-12-21-hotspot-lock-and-admission/README.md) · [支付与 Outbox 故障闭环验收](docs/verification/2026-12-16-payment-fault-closed-loop/README.md)

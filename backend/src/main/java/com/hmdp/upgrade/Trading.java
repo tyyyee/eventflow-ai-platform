@@ -38,6 +38,7 @@ public class Trading {
 
     private final JdbcTemplate db;
     private final Transactions tx;
+    private final boolean mysqlDialect;
 
     @Autowired(required = false)
     private Faults faults;
@@ -54,6 +55,63 @@ public class Trading {
     public Trading(JdbcTemplate db, Transactions tx) {
         this.db = db;
         this.tx = tx;
+        this.mysqlDialect = detectMySql(db);
+    }
+
+    private static boolean detectMySql(JdbcTemplate jdbc) {
+        try {
+            var ds = jdbc == null ? null : jdbc.getDataSource();
+            if (ds == null) {
+                return false;
+            }
+            try (var conn = ds.getConnection()) {
+                String product = conn.getMetaData().getDatabaseProductName();
+                return product != null && product.toLowerCase(java.util.Locale.ROOT).contains("mysql");
+            }
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private Map<String, Object> activityRead(long id) {
+        var rows = db.queryForList("SELECT * FROM ux_activity WHERE id=?", id);
+        if (rows.isEmpty()) {
+            throw new Problem(404, "ACTIVITY_NOT_FOUND");
+        }
+        return rows.get(0);
+    }
+
+    /**
+     * Acquires a shared read lock (MySQL FOR SHARE) on ux_reservation_epoch so concurrent async
+     * accepts/adjudications never block each other or the order-creation consumer (ux_activity),
+     * while Reservations.rebuild() fences them with ux_reservation_epoch FOR UPDATE.
+     */
+    private boolean verifyEpochShared(long activity, String epoch) {
+        String sql = mysqlDialect
+            ? "SELECT epoch FROM ux_reservation_epoch WHERE activity_id=? FOR SHARE"
+            : "SELECT epoch FROM ux_reservation_epoch WHERE activity_id=? FOR UPDATE";
+        var rows = telemetry.measure(SQL_EPOCH_CHECK, () -> db.queryForList(sql, activity));
+        return !rows.isEmpty() && epoch.equals(rows.get(0).get("epoch"));
+    }
+
+    private Request readWinnerAfterCollision(long user, String key, long activity, boolean validateHash) {
+        for (int attempt = 0; attempt < 10; attempt++) {
+            var found = requests("WHERE user_id=? AND request_key=?", user, key);
+            if (!found.isEmpty()) {
+                Request winner = found.get(0);
+                if (validateHash && !winner.hash().equals(hash(activity))) {
+                    throw new Problem(409, "IDEMPOTENCY_CONFLICT");
+                }
+                return winner;
+            }
+            try {
+                Thread.sleep(5);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return null;
     }
 
     private void legacy() {
@@ -168,20 +226,20 @@ public class Trading {
         String payloadHash = hash(activity);
         try {
             return tx.run(() -> {
-                var a = activity(activity, ACCEPT_LOCK_QUERY);
-                telemetry.untilTransactionCompletion(ACCEPT_LOCK_HELD);
+                // Strict lock DAG order: ux_reservation_epoch (S) -> ux_activity (X only if sync) -> ux_request.
+                if (epoch != null && !verifyEpochShared(activity, epoch)) {
+                    throw new Problem(503, "RESERVATION_EPOCH_CHANGED");
+                }
+                Map<String, Object> a;
+                if (synchronous) {
+                    a = activity(activity, ACCEPT_LOCK_QUERY);
+                    telemetry.untilTransactionCompletion(ACCEPT_LOCK_HELD);
+                } else {
+                    a = activityRead(activity);
+                }
                 Request replay = existing(user, key, activity);
                 if (replay != null) {
                     return replay;
-                }
-                if (epoch != null && read(
-                    SQL_EPOCH_CHECK,
-                    "SELECT COUNT(*) FROM ux_reservation_epoch WHERE activity_id=? AND epoch=?",
-                    Integer.class,
-                    activity,
-                    epoch
-                ) != 1) {
-                    throw new Problem(503, "RESERVATION_EPOCH_CHANGED");
                 }
                 Instant now = now();
                 if (now.isBefore(instant(a, "starts_at")) || !now.isBefore(instant(a, "ends_at"))) {
@@ -207,7 +265,7 @@ public class Trading {
                     : result(user, id);
             });
         } catch (DuplicateKeyException collision) {
-            Request replay = existing(user, key, activity);
+            Request replay = readWinnerAfterCollision(user, key, activity, true);
             if (replay == null) {
                 throw collision;
             }
@@ -215,8 +273,8 @@ public class Trading {
         }
     }
 
-    // Serialize adjudication with accept on the same activity row. A durable terminal
-    // request fences a delayed accept even after this transaction releases the lock.
+    // Serialize adjudication with accept via UNIQUE(user_id, request_key) and fence against
+    // recovery via shared lock on ux_reservation_epoch (no ux_activity exclusive lock).
     Request adjudicateReservation(long user, String key, long activity) {
         return adjudicateReservation(user, key, activity, null);
     }
@@ -226,16 +284,10 @@ public class Trading {
         validate(key, activity);
         try {
             return tx.run(() -> {
-                activity(activity);
-                if (epoch != null && read(
-                    SQL_EPOCH_CHECK,
-                    "SELECT COUNT(*) FROM ux_reservation_epoch WHERE activity_id=? AND epoch=?",
-                    Integer.class,
-                    activity,
-                    epoch
-                ) != 1) {
+                if (epoch != null && !verifyEpochShared(activity, epoch)) {
                     return null;
                 }
+                activityRead(activity);
                 var found = requests("WHERE user_id=? AND request_key=?", user, key);
                 if (!found.isEmpty()) {
                     return found.get(0);
@@ -251,8 +303,12 @@ public class Trading {
                 return result(user, id);
             });
         } catch (DuplicateKeyException collision) {
-            // Another activity may have claimed the globally unique user/key pair.
-            return requests("WHERE user_id=? AND request_key=?", user, key).get(0);
+            // Another activity or concurrent accept may have claimed the globally unique user/key pair.
+            Request winner = readWinnerAfterCollision(user, key, activity, false);
+            if (winner == null) {
+                throw collision;
+            }
+            return winner;
         }
     }
 

@@ -69,8 +69,9 @@ upgrade:
   reconcile-page-size: 32
   reconcile-budget: 100
   relay-batch: 100
-  relay-window: 1
+  relay-window: 4
   relay-delay-ms: 100
+  backlog-sample-ms: 250
   repair-batch: 100
   repair-delay-ms: 1000
   rate-user: 5
