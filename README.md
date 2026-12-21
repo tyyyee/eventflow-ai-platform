@@ -19,10 +19,10 @@ flowchart LR
         L2 -->|Bounded Fallback| DBRead[("MySQL 活动库")]
     end
 
-    subgraph TradePath["高并发交易链路：准入限流、防超卖与读写锁解耦"]
+    subgraph TradePath["高并发交易链路：准入限流、防超卖与热点锁解耦"]
         API --> Gate["前置准入层 (Semaphore + Redis 限流 + 250ms 内存积压采样)"]
         Gate --> Lua["Redis Lua 原子预扣 + 一人一单 + Epoch 校验"]
-        Lua --> AcceptTx["MySQL 异步受理: epoch FOR SHARE + ux_request/ux_outbox"]
+        Lua --> AcceptTx["MySQL 异步受理: epoch FOR SHARE + ux_request(V21 无外键锁)/ux_outbox"]
         AcceptTx --> Relay["Outbox Relay (租约领取 + 4 并发窗口 + 退避重试)"]
         Relay --> MQOrder[["RocketMQ 5.3.2 建单 Topic"]]
         MQOrder --> OrderConsumer["幂等建单消费 (ux_activity FOR UPDATE + 条件扣库)"]
@@ -54,29 +54,35 @@ flowchart LR
 sequenceDiagram
     autonumber
     participant U as 用户
-    participant A as Trading API
-    participant R as Redis (Lua + Epoch)
+    participant A as Trading API & Admission
+    participant R as Redis (限流 / Lua 预扣)
     participant DB as MySQL (业务库)
     participant O as Outbox Relay (Delivery)
     participant MQ as RocketMQ 5.3.2
     participant C as 建单消费者
 
-    U->>A: 发起抢票请求 (带幂等键 requestKey)
-    A->>R: Lua 原子校验一人一单 + 预扣库存 + 校验 Epoch
-    alt 售罄 / 已购 / Epoch 失效
-        R-->>A: 拒绝并返回原因
-        A-->>U: 返回明确状态
-    else 预扣成功
-        A->>DB: 同事务写入 ux_request(ACCEPTED) + ux_outbox
-        DB-->>A: 事务提交成功
-        A-->>U: 返回 202 已受理 (requestId)
-        O->>DB: FOR UPDATE SKIP LOCKED 领取待发 Outbox
-        O->>MQ: 发送建单消息 (仅 SEND_OK 才标记 sent_at)
-        Note over O,DB: 若发 MQ 后、标记 sent_at 前崩溃 (send-before-mark)<br/>重启后租约过期重发，由消费端幂等兜底
-        MQ->>C: 投递建单消息
-        C->>DB: 校验幂等/库存，条件扣减 + 写 ux_order + 写 ux_close_task
-        Note over C,MQ: 若提交后 ACK 丢失 (commit-before-ack)<br/>Broker 重投时读取终态直接幂等返回，不重复建单
-        C-->>MQ: 消费成功 (ACK)
+    U->>A: POST /v2/requests (带幂等键 requestId)
+    A->>A: 参数校验 + Semaphore 槽位 + 250ms 积压快照检查
+    A->>R: 用户/活动限流 + 售罄提示检查
+    alt 触发 429 / 503 / 409
+        A-->>U: 直接快速失败 (0 库存预扣、0 DB 写入；丢响应可走 GET /v2/requests/by-key)
+    else 准入通过
+        A->>R: Lua 原子校验一人一单 + 预扣库存 + 校验 Epoch
+        alt 售罄 / 已购 / Epoch 失效
+            R-->>A: 拒绝并返回原因
+            A-->>U: 返回明确状态
+        else 预扣成功
+            A->>DB: epoch FOR SHARE + 快照读活动 + 写 ux_request(V21 解除外键锁) + ux_outbox
+            DB-->>A: 事务提交成功 (不阻塞于消费端 ux_activity FOR UPDATE)
+            A-->>U: 返回 202 已受理 (requestId)
+            O->>DB: FOR UPDATE SKIP LOCKED 领取待发 Outbox (4 并发窗口)
+            O->>MQ: 发送建单消息 (仅 SEND_OK 才标记 sent_at)
+            Note over O,DB: 若发 MQ 后、标记 sent_at 前崩溃 (send-before-mark)<br/>重启后租约过期重发，由消费端幂等兜底
+            MQ->>C: 投递建单消息
+            C->>DB: 锁 ux_activity FOR UPDATE，条件扣减 + 写 ux_order + 写 ux_close_task
+            Note over C,MQ: 若提交后 ACK 丢失 (commit-before-ack)<br/>Broker 重投时读取终态直接幂等返回，不重复建单
+            C-->>MQ: 消费成功 (ACK)
+        end
     end
 ```
 
@@ -156,15 +162,19 @@ sequenceDiagram
 - **防穿透实测**：2,000 个无效 ID 探测请求中，Bloom Filter 直接拦截 **1,982 个（99.1%）**，全部返回 `404`。
 - **工程边界结论**：本地缓存收益高度依赖热点命中率；在完全均匀的 10,000 Key 访问下因命中率下降与异步刷新开销出现 QPS 回落，但错误数从 64 降至 0。
 
-### 2. 高并发抢票准入与热点行锁解耦对照实测
+### 2. 高并发抢票准入、真机 MySQL 8.0 热点锁解耦与集成验收
 
-最新瓶颈优化对照（2026-12-21，[验收报告](docs/verification/2026-12-21-hotspot-lock-and-admission/README.md)）：`HotspotOptimizationTest` 等 11 个核心测试类共 **70/70 项全通过（0 失败、0 错误、0 跳过）**。
+最新瓶颈优化与真机复验（2026-12-21，[验收报告](docs/verification/2026-12-21-hotspot-lock-and-admission/README.md)）：
 
-| 瓶颈对照实验 | 优化前基线 | 优化后实测 | 优化效果 |
-| :--- | ---: | ---: | :--- |
-| **限流拒绝流量反打**（200 请求，20 通过 / 180 触发 429） | Redis `reserve` 200 次、MySQL `releaseNow` 写 **360 行** | Redis `reserve` **20 次**、MySQL 写 **0 行** | **100% 消除被限流流量反打 Redis 库存与 MySQL 行锁** |
-| **准入层积压查询开销**（500 次通过请求） | **500 次**同步 `COUNT(*)` SQL | **1 次**（250ms 周期内存采样） | **热路径 SQL 减少 99.8%**，保留 fail-closed 保护 |
-| **异步受理 vs 消费端 `ux_activity` 行锁争抢**（消费持锁 300ms + 40 并发受理） | 持锁期间完成 **0/40**，耗时 **331 ms**，累计锁等 **2,293.3 ms** | 持锁期间完成 **40/40**，耗时 **43 ms**，活动锁等 **0.0 ms** | **`ux_reservation_epoch FOR SHARE` 读写锁解耦，耗时降 87.0%（7.7x）** |
+- **真实中间件集成（MySQL 8.0.31 V1→V21 + Redis + RocketMQ 5.3.2）**：`MiddlewareTest` **32/32** + `ReliabilityIntegrationTest` **8/8** 共 **40/40 全部通过**（JVM `GMT+08:00` 与 `UTC` 双时区复验通过）。
+- **核心单元测试（H2 MySQL 模式）**：`HotspotOptimizationTest` 等 11 个测试类共 **71/71 全部通过**。
+
+| 验证维度 | 验证环境 | 实测结果 |
+| :--- | :--- | :--- |
+| **真机 InnoDB 热点行锁解耦（RC & RR）** | MySQL 8.0.31（`V21` 解除 `ux_request` 物理外键 + `ux_reservation_epoch FOR SHARE`） | 消费端持有 `ux_activity FOR UPDATE` 期间，8 个工作线程并发提交 16 笔异步受理**全部在释放前直接提交**；随后 16 笔建单完成，不变量为 0 |
+| **跨时区积压超龄保护** | MySQL 8.0.31（`UTC`）+ JVM `GMT+08:00` / `UTC` | SQL `TIMESTAMPDIFF` 消除 8 小时偏移，`MiddlewareTest` 32/32 与 UTC 对照全通过 |
+| **限流前置与丢响应回查** | H2 + Redis 限流桩（200 请求：20 通过 / 180 触发 429） | 180 笔拒绝请求 0 次触碰 `reserve()`、0 次触发 `releaseNow()` 与 MySQL 写入；429 期间通过 `GET /v2/requests/by-key/{key}` 可恢复原结果 |
+| **积压内存采样与严格 5 秒 fail-closed** | H2 确定性时钟与故障注入 | 500 次连续准入仅执行 1 次积压 SQL；250ms 失败退避防串行雪崩，慢查询跨越 5 秒边界严格返回 `503 ADMISSION_UNAVAILABLE` |
 
 ### 3. 模拟支付、延迟关单与 Outbox 故障闭环验收
 

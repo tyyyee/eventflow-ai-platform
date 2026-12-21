@@ -38,7 +38,7 @@ public class Trading {
 
     private final JdbcTemplate db;
     private final Transactions tx;
-    private final boolean mysqlDialect;
+    private volatile Boolean mysqlDialect;
 
     @Autowired(required = false)
     private Faults faults;
@@ -55,20 +55,27 @@ public class Trading {
     public Trading(JdbcTemplate db, Transactions tx) {
         this.db = db;
         this.tx = tx;
-        this.mysqlDialect = detectMySql(db);
     }
 
-    private static boolean detectMySql(JdbcTemplate jdbc) {
+    private boolean isMySqlDialect() {
+        Boolean cached = mysqlDialect;
+        if (cached != null) {
+            return cached;
+        }
         try {
-            var ds = jdbc == null ? null : jdbc.getDataSource();
+            var ds = db == null ? null : db.getDataSource();
             if (ds == null) {
                 return false;
             }
             try (var conn = ds.getConnection()) {
                 String product = conn.getMetaData().getDatabaseProductName();
-                return product != null && product.toLowerCase(java.util.Locale.ROOT).contains("mysql");
+                boolean detected = product != null && product.toLowerCase(java.util.Locale.ROOT).contains("mysql");
+                mysqlDialect = detected;
+                return detected;
             }
-        } catch (Exception ignored) {
+        } catch (Exception failure) {
+            org.slf4j.LoggerFactory.getLogger(Trading.class)
+                .warn("Database dialect detection failed; falling back to FOR UPDATE until next attempt", failure);
             return false;
         }
     }
@@ -87,7 +94,7 @@ public class Trading {
      * while Reservations.rebuild() fences them with ux_reservation_epoch FOR UPDATE.
      */
     private boolean verifyEpochShared(long activity, String epoch) {
-        String sql = mysqlDialect
+        String sql = isMySqlDialect()
             ? "SELECT epoch FROM ux_reservation_epoch WHERE activity_id=? FOR SHARE"
             : "SELECT epoch FROM ux_reservation_epoch WHERE activity_id=? FOR UPDATE";
         var rows = telemetry.measure(SQL_EPOCH_CHECK, () -> db.queryForList(sql, activity));
@@ -508,7 +515,8 @@ public class Trading {
         );
         long mismatched = db.queryForObject(
             "SELECT COUNT(*) FROM ux_request r WHERE (state='SUCCEEDED' AND NOT EXISTS(SELECT 1 FROM ux_order o WHERE o.request_id=r.id)) "
-                + "OR (state<>'SUCCEEDED' AND EXISTS(SELECT 1 FROM ux_order o WHERE o.request_id=r.id))",
+                + "OR (state<>'SUCCEEDED' AND EXISTS(SELECT 1 FROM ux_order o WHERE o.request_id=r.id)) "
+                + "OR NOT EXISTS(SELECT 1 FROM ux_activity a WHERE a.id=r.activity_id)",
             Long.class
         );
         long pending = db.queryForObject("SELECT COUNT(*) FROM ux_request WHERE state='ACCEPTED'", Long.class);

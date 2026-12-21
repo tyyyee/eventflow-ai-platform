@@ -175,4 +175,63 @@ class ReliabilityIntegrationTest {
             assertEquals("database",local.get(id).name());
         } finally { local.close(); }
     }
+    @Test void asyncAcceptCommitsWhileConsumerHoldsActivityExclusiveLockInBothRcAndRr() throws Exception {
+        for (int isolation : new int[] {
+            java.sql.Connection.TRANSACTION_READ_COMMITTED,
+            java.sql.Connection.TRANSACTION_REPEATABLE_READ
+        }) {
+            long a = activity(30);
+            productionReservations.prepare(a, 30);
+            String epoch = db.queryForObject("SELECT epoch FROM ux_reservation_epoch WHERE activity_id=?", String.class, a);
+            var pool = Executors.newFixedThreadPool(9);
+            try {
+                var holderLocked = new CountDownLatch(1);
+                var releaseHolder = new CountDownLatch(1);
+                var holder = pool.submit(() -> {
+                    try (var conn = db.getDataSource().getConnection()) {
+                        conn.setAutoCommit(false);
+                        conn.setTransactionIsolation(isolation);
+                        try (var ps = conn.prepareStatement("SELECT available FROM ux_activity WHERE id=? FOR UPDATE")) {
+                            ps.setLong(1, a);
+                            try (var rs = ps.executeQuery()) {
+                                assertTrue(rs.next());
+                            }
+                        }
+                        holderLocked.countDown();
+                        assertTrue(releaseHolder.await(5, TimeUnit.SECONDS));
+                        conn.commit();
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+                assertTrue(holderLocked.await(2, TimeUnit.SECONDS));
+
+                // While consumer holds ux_activity FOR UPDATE, submit 16 concurrent async accepts on the same activity.
+                List<Future<Trading.Request>> accepts = new ArrayList<>();
+                for (int i = 1; i <= 16; i++) {
+                    long user = a * 100 + i;
+                    String key = "fk_decoupled_" + isolation + "_" + i;
+                    accepts.add(pool.submit(() -> trading.acceptReserved(user, key, a, false, epoch)));
+                }
+                List<Trading.Request> committed = new ArrayList<>();
+                for (var f : accepts) {
+                    // Must complete and commit WITHOUT waiting for releaseHolder!
+                    var req = f.get(3, TimeUnit.SECONDS);
+                    assertEquals("ACCEPTED", req.state());
+                    committed.add(req);
+                }
+                releaseHolder.countDown();
+                holder.get(5, TimeUnit.SECONDS);
+
+                // Drain all 16 accepted requests into confirmed orders and check invariants.
+                for (var req : committed) {
+                    assertEquals("SUCCEEDED", trading.process(event(req)).state());
+                }
+                assertEquals(14, db.queryForObject("SELECT available FROM ux_activity WHERE id=?", Integer.class, a));
+                valid();
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+    }
 }

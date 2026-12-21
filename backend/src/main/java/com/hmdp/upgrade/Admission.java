@@ -1,6 +1,5 @@
 package com.hmdp.upgrade;
 
-import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.Semaphore;
@@ -22,9 +21,10 @@ public class Admission {
         return 1
         """, Long.class);
 
-    private record BacklogSnapshot(long total, long oldestAgeSeconds, long sampledAtNanos) {}
+    record BacklogSnapshot(long total, long oldestAgeSeconds, long sampledAtNanos) {}
 
-    private static final long STALE_FAIL_CLOSED_NANOS = TimeUnitNanos.seconds(5);
+    static final long STALE_FAIL_CLOSED_NANOS = 5_000_000_000L;
+    private static final long FAILURE_BACKOFF_NANOS = 250_000_000L;
 
     private final StringRedisTemplate redis;
     private final JdbcTemplate db;
@@ -42,6 +42,7 @@ public class Admission {
     private boolean jobs = true;
 
     private volatile BacklogSnapshot backlogSnapshot;
+    private volatile long nextFailureRetryAtNanos;
 
     public Admission(
         StringRedisTemplate redis,
@@ -93,25 +94,43 @@ public class Admission {
         }
     }
 
+    long nanoTime() {
+        return System.nanoTime();
+    }
+
+    int availablePermits() {
+        return slots.availablePermits();
+    }
+
     private BacklogSnapshot currentBacklog() {
-        long nowNanos = System.nanoTime();
-        long refreshNanos = Math.max(1L, backlogSampleMs) * 1_000_000L;
+        long nowNanos = nanoTime();
+        long refreshNanos = Math.min(Math.max(1L, backlogSampleMs) * 1_000_000L, STALE_FAIL_CLOSED_NANOS);
         BacklogSnapshot current = backlogSnapshot;
         if (current != null && nowNanos - current.sampledAtNanos() < refreshNanos) {
             return current;
         }
         synchronized (sampleLock) {
             current = backlogSnapshot;
-            nowNanos = System.nanoTime();
+            nowNanos = nanoTime();
             if (current != null && nowNanos - current.sampledAtNanos() < refreshNanos) {
                 return current;
             }
+            // During brief failure backoff, do not stampede DB serially; return snapshot only if strictly within 5s.
+            if (nowNanos < nextFailureRetryAtNanos) {
+                if (current != null && nowNanos - current.sampledAtNanos() <= STALE_FAIL_CLOSED_NANOS) {
+                    return current;
+                }
+                throw new Problem(503, "ADMISSION_UNAVAILABLE");
+            }
             try {
-                BacklogSnapshot fresh = queryBacklog(nowNanos);
+                BacklogSnapshot fresh = queryBacklog();
                 backlogSnapshot = fresh;
+                nextFailureRetryAtNanos = 0L;
                 return fresh;
             } catch (RuntimeException unavailable) {
-                if (current != null && nowNanos - current.sampledAtNanos() <= STALE_FAIL_CLOSED_NANOS) {
+                long failedAtNanos = nanoTime();
+                nextFailureRetryAtNanos = failedAtNanos + FAILURE_BACKOFF_NANOS;
+                if (current != null && failedAtNanos - current.sampledAtNanos() <= STALE_FAIL_CLOSED_NANOS) {
                     return current;
                 }
                 throw unavailable;
@@ -119,35 +138,19 @@ public class Admission {
         }
     }
 
-    private BacklogSnapshot queryBacklog(long sampledAtNanos) {
+    /**
+     * Computes backlog age entirely inside the database session timezone (UTC in MySQL) so JVM
+     * timezone differences (e.g., GMT+08:00 vs UTC) never skew oldestAgeSeconds.
+     */
+    private BacklogSnapshot queryBacklog() {
         var row = db.queryForMap(
-            "SELECT COUNT(*) AS total, MIN(created_at) AS oldest, CURRENT_TIMESTAMP(3) AS now_ts "
+            "SELECT COUNT(*) AS total, "
+                + "COALESCE(TIMESTAMPDIFF(SECOND, MIN(created_at), CURRENT_TIMESTAMP(3)), 0) AS oldest_age_seconds "
                 + "FROM ux_request WHERE state='ACCEPTED'"
         );
         long total = ((Number) row.get("total")).longValue();
-        long oldestAgeSeconds = 0L;
-        if (row.get("oldest") != null) {
-            var oldestTime = toInstant(row.get("oldest"));
-            var nowTime = toInstant(row.get("now_ts"));
-            oldestAgeSeconds = Math.max(0L, Duration.between(oldestTime, nowTime).getSeconds());
-        }
-        return new BacklogSnapshot(total, oldestAgeSeconds, sampledAtNanos);
-    }
-
-    private static java.time.Instant toInstant(Object value) {
-        if (value instanceof Timestamp ts) {
-            return ts.toInstant();
-        }
-        if (value instanceof java.time.OffsetDateTime odt) {
-            return odt.toInstant();
-        }
-        if (value instanceof java.time.LocalDateTime ldt) {
-            return ldt.atZone(java.time.ZoneId.systemDefault()).toInstant();
-        }
-        if (value instanceof java.time.Instant instant) {
-            return instant;
-        }
-        return Timestamp.valueOf(value.toString()).toInstant();
+        long oldestAgeSeconds = Math.max(0L, ((Number) row.get("oldest_age_seconds")).longValue());
+        return new BacklogSnapshot(total, oldestAgeSeconds, nanoTime());
     }
 
     @Scheduled(fixedDelayString = "${upgrade.backlog-sample-ms:250}")
@@ -157,9 +160,10 @@ public class Admission {
         }
         synchronized (sampleLock) {
             try {
-                backlogSnapshot = queryBacklog(System.nanoTime());
+                backlogSnapshot = queryBacklog();
+                nextFailureRetryAtNanos = 0L;
             } catch (RuntimeException ignored) {
-                // Keep previous snapshot until stale fail-closed window expires.
+                nextFailureRetryAtNanos = nanoTime() + FAILURE_BACKOFF_NANOS;
             }
         }
     }
@@ -173,12 +177,6 @@ public class Admission {
             redis.opsForValue().set("ux:sold:{" + activity + "}", "1", Duration.ofSeconds(2));
         } catch (Exception ignored) {
             // A hint failure must not roll back a committed order.
-        }
-    }
-
-    private static final class TimeUnitNanos {
-        private static long seconds(long s) {
-            return s * 1_000_000_000L;
         }
     }
 }

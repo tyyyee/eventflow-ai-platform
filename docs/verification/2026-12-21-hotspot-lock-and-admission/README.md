@@ -1,51 +1,60 @@
-# 高并发抢票链路瓶颈优化与前后对照验收
+# 高并发抢票链路瓶颈优化、真机 MySQL 锁解耦与验收报告
 
-完成时间：2026-12-21（Java 17 + Maven 3.9.16，H2 MySQL 兼容模式确定性并发压测与一致性验证）。
+完成时间：2026-12-21（Java 17 + Maven 3.9.16；分别完成 H2 确定性单元测试与**本机独立 MySQL 8.0.31 + Redis + RocketMQ 5.3.2 真机集成验收**）。
 
-本轮围绕**“已使用 Redis Lua + RocketMQ 异步建单，为何抢票链路仍存在高并发瓶颈”**展开源码级排查，定位并修复了 4 处真实瓶颈，在同机同环境完成优化前基线与优化后对照实测。
+本轮围绕**“已使用 Redis Lua + RocketMQ 异步建单，为何抢票链路仍存在高并发瓶颈”**展开源码排查，并结合独立对抗审计发现的 **InnoDB 外键隐式共享锁** 与 **JVM/MySQL 时区差** 两个真机问题完成二次整改与真机复验。
 
-## 一、定位到的 4 个真实源码瓶颈与优化方案
+---
+
+## 一、定位并修复的 5 项核心工程问题
 
 1. **限流顺序倒置导致拒绝流量反打 MySQL（[Api.java](../../../backend/src/main/java/com/hmdp/upgrade/Api.java)）**
-   - **优化前**：先执行 `productionReservations.reserve()` 预扣 Redis 库存，再执行 `gate.enter()` 限流/准入；每笔触发 `429 RATE_LIMITED` 或 `503 ADMISSION_BUSY` 的请求都不得不调用 `releaseNow() -> adjudicateReservation()`，反过来打开 MySQL 事务、争抢 `ux_activity FOR UPDATE` 并向 `ux_request` 与 `ux_reservation_action` 各写入 1 行。
-   - **优化后**：先执行入参校验与 `gate.enter()` 准入限流，再执行 `reserve()` 预扣库存；超限流量直接快速失败，不触碰 Redis 库存与 MySQL；同时保留 `ADMISSION_UNAVAILABLE` 异常时的原幂等键结果重查能力。
-2. **准入层同步 `COUNT(*)` 积压检查（[Admission.java](../../../backend/src/main/java/com/hmdp/upgrade/Admission.java)）**
-   - **优化前**：每笔抢票请求同步执行 `SELECT COUNT(*), MIN(created_at) FROM ux_request WHERE state='ACCEPTED'`，有积压时再补一次 `SELECT CURRENT_TIMESTAMP(3)`。
-   - **优化后**：合并为单条 SQL（带 `CURRENT_TIMESTAMP(3) AS now_ts`），由 `@Scheduled(fixedDelay = 250ms)` 与单飞双检锁维护内存快照；数据库短暂抖动时在 5 秒窗口内沿用旧快照，超时则 fail-closed 返回 `503 ADMISSION_UNAVAILABLE`。
-3. **异步受理与建单消费互相争抢 `ux_activity FOR UPDATE` 热点行锁（[Trading.java](../../../backend/src/main/java/com/hmdp/upgrade/Trading.java)、[Reservations.java](../../../backend/src/main/java/com/hmdp/upgrade/Reservations.java)）**
-   - **优化前**：异步受理 `acceptTransaction(synchronous=false)` 与孤儿裁决 `adjudicateReservation` 均对 `ux_activity` 加排他锁 `FOR UPDATE`，导致上游写 Outbox 与下游 `Trading.process()` 扣库存完全串行互斥。
-   - **优化后**：引入基于 `ux_reservation_epoch` 的读写锁分离与全局无环加锁顺序（`ux_reservation_epoch -> ux_activity -> ux_request`）：
-     - 异步受理与孤儿裁决：对 `ux_reservation_epoch` 加 **MySQL `FOR SHARE` 共享读锁**（H2 回退为 `ux_reservation_epoch FOR UPDATE`，仍与 `ux_activity` 完全解耦），普通快照读校验活动元数据，单请求并发竞争交由 `ux_request` 的 `UNIQUE(user_id, request_key)` + 事务外 `DuplicateKeyException` 重读裁决。
-     - 消费建单 `Trading.process()`：独占 `ux_activity FOR UPDATE` 扣库存，与上游受理彻底零锁互斥。
-     - Redis 故障恢复 `Reservations.rebuild()`：按 DAG 顺序先锁 `ux_reservation_epoch FOR UPDATE`（排他写锁，自动排空并阻塞并发 `FOR SHARE` 受理），再锁 `ux_activity FOR UPDATE` 完成过期清理与 `epoch` 切换，杜绝老 `epoch` 幽灵请求。
-4. **Outbox 投递并发窗口调优（[application.yml](../../../backend/src/main/resources/application.yml)）**
-   - 将 `upgrade.relay-window` 从 `1` 调整为 `4`（有界范围 `1..8` 内），在保持内存与在途队列严格有界的前提下提升单轮 Outbox 并发投递能力。
+   - **修复前**：先执行 `productionReservations.reserve()` 预扣 Redis 库存，再执行 `gate.enter()` 限流；被限流拒绝的请求必须触发 `releaseNow() -> adjudicateReservation()` 反打 MySQL 写 `ux_request` 与 `ux_reservation_action`。
+   - **修复后**：先执行参数校验与 `gate.enter()` 准入限流，再执行 `reserve()` 预扣；超限流量直接返回 `429`/`503`/`409`，不触碰 Redis 库存与 MySQL。同时新增只读幂等键查询端点 `GET /v2/requests/by-key/{requestKey}?activityId=...`，保障写接口限流期间客户端仍可按原幂等键恢复丢失的响应，且不向 429 洪峰放开数据库写入。
+2. **准入层积压采样与时区免疫（[Admission.java](../../../backend/src/main/java/com/hmdp/upgrade/Admission.java)）**
+   - **时区修复**：使用数据库侧 `COALESCE(TIMESTAMPDIFF(SECOND, MIN(created_at), CURRENT_TIMESTAMP(3)), 0)` 直接在 MySQL 会话时区（UTC）计算积压秒数，彻底消除 Connector/J `LocalDateTime` 与 JVM 默认 `GMT+08:00` 之间的 8 小时偏差。
+   - **并发与降级加固**：`@Scheduled(fixedDelay = 250ms)` + 单飞双检锁缓存内存快照；数据库查询失败时写入 250ms 退避窗口防止同步线程串行雪崩；异常分支在 SQL 返回后重新读取 `nanoTime()` 严格校验 5 秒上限，超时立即 fail-closed 返回 `503 ADMISSION_UNAVAILABLE`。
+3. **异步受理与建单消费热点行锁解耦 + 解除 InnoDB 外键隐式共享锁（[Trading.java](../../../backend/src/main/java/com/hmdp/upgrade/Trading.java)、[Reservations.java](../../../backend/src/main/java/com/hmdp/upgrade/Reservations.java)、[V21__decouple_request_activity_fk.sql](../../../backend/src/main/resources/db/migration/V21__decouple_request_activity_fk.sql)）**
+   - **第一阶段**：异步受理 `acceptTransaction(synchronous=false)` 与孤儿裁决 `adjudicateReservation` 移除显式 `ux_activity FOR UPDATE`，改为普通快照读活动元数据 + 对 `ux_reservation_epoch` 加 **MySQL 8 `FOR SHARE` 共享读锁**（H2 自动回退为 `ux_reservation_epoch FOR UPDATE`）；运维恢复 `Reservations.rebuild()` 按 `ux_reservation_epoch (X) -> ux_activity (X) -> ux_request (X)` 顺序加锁，排空并栅栏拦截老 `epoch` 受理。
+   - **第二阶段（真机 MySQL 8.0 发现的深层根因）**：在真实 MySQL 8.0.31（`foreign_key_checks=1`）下复现发现，`INSERT INTO ux_request` 会因 `FOREIGN KEY (activity_id) REFERENCES ux_activity(id)` 隐式申请父行 `S,REC_NOT_GAP` 锁，仍阻塞在消费端 `ux_activity` 排他锁上。
+   - **最终闭环**：通过 Flyway `V21__decouple_request_activity_fk.sql` 解除高并发受理表 `ux_request` 对 `ux_activity` 的物理外键（保留 `ux_order` 与 `ux_reservation_epoch` 的物理外键，并在 `Trading.activityRead()` 与 `Trading.invariants()` 保障应用层引用完整性），同时将 `Trading` 数据库方言检测改为延迟重试并记录告警日志。
+4. **Outbox 并发投递窗口调优（[application.yml](../../../backend/src/main/resources/application.yml)）**
+   - `upgrade.relay-window` 从 `1` 调整为 `4`（受 `Delivery.validateSettings()` `1..8` 有界限制），显式配置 `backlog-sample-ms: 250`。
 
-## 二、优化前后对照实测（[HotspotOptimizationTest.java](../../../backend/src/test/java/com/hmdp/upgrade/HotspotOptimizationTest.java)）
+---
 
-| 实测指标 | 优化前基线 | 优化后 | 变化 |
-| :--- | ---: | ---: | :--- |
-| 200 请求限流场景（20 通过 / 180 拒绝 429）Redis `reserve` 次数 | 200 | **20** | 消除 180 次无效库存预扣 |
-| 180 笔被限流请求触发 `releaseNow` 与 MySQL 写入行数 | 180 次 / **360 行** | **0 次 / 0 行** | **100% 消除拒绝流量反打 MySQL** |
-| 500 次通过请求的准入层积压 SQL 次数 | 500 | **1** | **热路径 SQL 减少 99.8%** |
-| 消费端持 `ux_activity FOR UPDATE`（300ms）期间完成异步受理数（共 40 并发） | 0 / 40 | **40 / 40** | 上下游彻底解除活动行锁互斥 |
-| 上述 40 并发异步受理总耗时 | 331 ms | **43 ms** | **耗时降低 87.0%（7.7x）** |
-| 上述 40 并发 `ACCEPT_LOCK_QUERY` 累计锁等待耗时 | 2,293.3 ms | **0.0 ms** | 彻底消除异步受理端活动行锁等待 |
+## 二、真机 MySQL 8.0.31 + Redis + RocketMQ 5.3.2 集成验收（核心证据）
 
-## 三、全量回归与一致性验证结果
+在独立洁净库 `qupiao_verify_clean`（MySQL 8.0.31 端口 `35307`，会话时区 `UTC`；Redis `38380` DB13；RocketMQ 5.3.2 `41876/41911`）从零执行 Flyway **V1 → V21** 迁移并运行全量集成测试：
+
+| 验收项目 | 运行环境与时区 | 实测结果 |
+| :--- | :--- | :--- |
+| Flyway 全量迁移（V1 → V21） | MySQL 8.0.31，洁净库 | **21/21 成功**；`information_schema` 核验 `ux_request` 外键已解除，`ux_order`、`ux_reservation_epoch` 外键保留 |
+| `MiddlewareTest` 全量集成 | JVM `GMT+08:00` + MySQL `UTC` | **32/32 全部通过**（含 `backlogAndAgeProtectDatabaseAdmission`、`redisLuaLimitIsAtomic`） |
+| `ReliabilityIntegrationTest` 全量集成 | JVM `GMT+08:00` + MySQL `UTC` | **8/8 全部通过**（含真机 RC & RR 锁解耦测试 + Epoch 恢复栅栏测试） |
+| 时区交叉复验 `MiddlewareTest#backlogAndAgeProtectDatabaseAdmission` | JVM `UTC` + MySQL `UTC` | **1/1 通过** |
+| **真机 InnoDB 双连接锁解耦证明**（`asyncAcceptCommitsWhileConsumerHoldsActivityExclusiveLockInBothRcAndRr`） | MySQL 8.0.31，分别在 `READ COMMITTED` 与 `REPEATABLE READ` 下执行 | 连接 A 持有 `ux_activity FOR UPDATE` 期间，8 个工作线程并发提交 16 笔异步 `acceptReserved`（`FOR SHARE` 锁 `ux_reservation_epoch` + `INSERT ux_request` + `INSERT ux_outbox`）**全部在连接 A 释放锁前直接提交成功**；随后 16 笔建单完成，剩余库存精确为 `14/30`，`invariants()` 零违背 |
+
+---
+
+## 三、H2 确定性单元测试与边界回归
 
 ```powershell
 $env:JAVA_HOME='F:\Java17\JDK 17'
 mvn -f backend/pom.xml -B -ntp test -Dtest='HotspotOptimizationTest,TradingTest,PaymentsTest,PaymentFaultClosedLoopTest,DeliveryErrorTest,DeliveryWindowTest,WaitlistsTest,ReservationsPagingTest,ShopCacheTest,ShopBloomTest,CacheCircuitTest'
 ```
 
-- **执行结果**：11 个测试类共 **70/70 项全部通过（0 失败、0 错误、0 跳过，耗时 15.139 s）**。
-- **一致性专项覆盖**：
-  - `recoveryExclusiveEpochLockFencesConcurrentAsyncAccept`：模拟 `rebuild()` 持有 `ux_reservation_epoch FOR UPDATE` 期间老 `epoch` 异步受理到达，验证受理被栅栏阻塞并在切换后返回 `503 RESERVATION_EPOCH_CHANGED`，0 条幽灵请求漏入。
-  - `concurrentAsyncAcceptAdjudicateAndOrderConsumerPreserveZeroViolations`：40 轮高并发同键 `acceptReserved` 与 `adjudicateReservation` 竞态叠加 `Trading.process()` 建单，验证每轮收敛为唯一持久请求，库存与状态不变量全为 0。
-  - `sampledBacklogEnforcesLimitsDegradesBrieflyAndFailsClosedWhenDbUnavailable`：验证 `BACKLOG_FULL`、`BACKLOG_TOO_OLD` 与数据库不可用时 fail-closed（`503 ADMISSION_UNAVAILABLE`）。
+- **执行结果**：11 个测试类共 **71/71 项全部通过（0 失败、0 错误、0 跳过）**。
+- **`HotspotOptimizationTest`（5 项确定性边界覆盖）**：
+  1. **限流前置与丢响应回查**：200 请求（20 通过 / 180 触发 429，Redis 限流桩模拟）下，仅 20 次进入 `reserve()`，0 次触发 `releaseNow()`，0 行 `EXPIRED`/`RELEASE` 误写库；429 期间通过 `GET /v2/requests/by-key/{key}` 成功恢复原 `ACCEPTED` 结果。
+  2. **500 次准入采样**：500 次连续 `Admission.enter()` 仅触发 1 次积压 SQL 查询。
+  3. **Semaphore 槽位零泄漏**：逐分支断言 `INVALID_REQUEST(400)`、`RATE_LIMITED(429)`、`SOLD_OUT_HINT(409)`、`SOLD_OUT(409)`、`ALREADY_PURCHASED(409)` 与正常 `202` 后 `availablePermits() == 16`。
+  4. **严格 5 秒 fail-closed 与 250ms 失败退避**：覆盖 58s 放行 / 61s 拒单、4.9s 快照短故障降级、250ms 退避防串行雪崩、4.9s 快照遇 3s 慢查询（总龄 7.9s > 5s）严格 fail-closed、5.1s 过期立即 fail-closed。
+  5. **恢复排他栅栏与双向同键竞态**：模拟 `rebuild()` 持 `ux_reservation_epoch FOR UPDATE` 拦截老 `epoch` 受理返回 `503 RESERVATION_EPOCH_CHANGED`；40 轮 `acceptReserved` 与 `adjudicateReservation` 同键并发收敛后建单，不变量均为 0。
 
-## 四、验证边界说明
+---
 
-- 本轮前后对照在 H2 MySQL 兼容模式 + 确定性并发夹具下完成，用于精确量化限流放大、SQL 采样削减与行锁解耦效果，不直接等同于多节点生产集群 QPS 极限。
-- 生产环境 MySQL 8.0 自动启用 `SELECT epoch FROM ux_reservation_epoch WHERE activity_id=? FOR SHARE` 共享读锁（多并发受理间零互斥）；H2 不支持 `FOR SHARE` 语法时自动降级为 `ux_reservation_epoch FOR UPDATE`（仍与 `ux_activity` 消费锁完全分离并保持与 `rebuild()` 互斥）。
+## 四、验证边界与适用范围说明
+
+- 本轮真机集成测试验证了 **MySQL 8.0.31 RC/RR 下的真实锁解耦、跨时区积压年龄计算、Epoch 恢复栅栏与 40/40 中间件集成正确性**；尚未执行多节点生产规模的全链路 TPS 对比压测，因此不宣称具体生产建单 TPS 倍数。
+- 候补晋升链路（`Waitlists`）为后台定时单任务消费，仍沿用其既有预占逻辑；本轮前置准入优化作用于用户高频 HTTP 抢票入口 `POST /v2/requests`。

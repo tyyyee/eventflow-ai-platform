@@ -48,9 +48,13 @@ public class Api {
             });
         } catch (Problem rejected) {
             if ("ADMISSION_UNAVAILABLE".equals(rejected.code)) {
-                var replay = trading.existing(user, body.requestId(), body.activityId());
-                if (replay != null) {
-                    return response(replay);
+                try {
+                    var replay = trading.existing(user, body.requestId(), body.activityId());
+                    if (replay != null) {
+                        return response(replay);
+                    }
+                } catch (org.springframework.dao.DataAccessException ignored) {
+                    throw rejected;
                 }
             }
             throw rejected;
@@ -116,7 +120,24 @@ public class Api {
     private ResponseEntity<?> response(Trading.Request r) {
         return ResponseEntity.status(r.state().equals("ACCEPTED")?202:200).body(r);
     }
-    @GetMapping("/requests/{id}") public Object result(@PathVariable String id,HttpServletRequest req) { return trading.result(user(req),id); }
+    @GetMapping("/requests/{id}")
+    public Object result(@PathVariable String id, HttpServletRequest req) {
+        return trading.result(user(req), id);
+    }
+
+    /** Dedicated idempotency-key lookup so clients can recover lost responses even when POST /requests is rate-limited. */
+    @GetMapping("/requests/by-key/{requestKey}")
+    public Object resultByKey(
+        @PathVariable String requestKey,
+        @RequestParam long activityId,
+        HttpServletRequest req
+    ) {
+        var found = trading.existing(user(req), requestKey, activityId);
+        if (found == null) {
+            throw new Problem(404, "REQUEST_NOT_FOUND");
+        }
+        return response(found);
+    }
     @GetMapping("/requests/{id}/order") public Object order(@PathVariable String id,HttpServletRequest req) { return trading.order(user(req),id); }
     @PostMapping("/requests/{id}/{action:confirm|cancel}")
     public Object change(@PathVariable String id,@PathVariable String action,HttpServletRequest req) {

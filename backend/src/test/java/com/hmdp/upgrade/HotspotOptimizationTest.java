@@ -12,6 +12,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.ClassPathResource;
@@ -30,8 +31,9 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 /**
- * Deterministic concurrency, lock-contention, overload-protection, and consistency verification suite
- * for pre-reserve admission, sampled backlog gating, and ux_reservation_epoch lock decoupling.
+ * Deterministic unit-level verification for pre-reserve admission, sampled backlog boundaries,
+ * permit leak safety, lost-response key lookup, and epoch/request concurrency semantics.
+ * Real MySQL 8.0 InnoDB FK/FOR SHARE verification runs in ReliabilityIntegrationTest.
  */
 class HotspotOptimizationTest {
     private DriverManagerDataSource source;
@@ -77,14 +79,6 @@ class HotspotOptimizationTest {
                 }
                 return super.queryForMap(sql, args);
             }
-
-            @Override
-            public <T> T queryForObject(String sql, Class<T> requiredType) {
-                if (sql.contains("CURRENT_TIMESTAMP")) {
-                    backlogSqlCount.incrementAndGet();
-                }
-                return super.queryForObject(sql, requiredType);
-            }
         };
 
         var now = Instant.now();
@@ -105,8 +99,7 @@ class HotspotOptimizationTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void preReserveAdmissionSampledBacklogAndDecoupledAsyncLockMetrics() throws Exception {
-        // --- 1. Rate-limit rejection must NEVER touch Redis stock or trigger MySQL releaseNow/adjudicate ---
+    void preReserveAdmissionEliminatesRateLimitAmplificationAndSupportsByKeyRecovery() {
         var redis = mock(StringRedisTemplate.class);
         var rateCounter = new AtomicInteger();
         when(redis.execute(any(DefaultRedisScript.class), anyList(), any(), any())).thenAnswer(inv ->
@@ -165,18 +158,24 @@ class HotspotOptimizationTest {
             "SELECT COUNT(*) FROM ux_reservation_action WHERE action='RELEASE'",
             Integer.class
         );
-        System.out.printf(
-            "METRIC_RATE_LIMIT: accepted=%d rejected429=%d reserveCalls=%d releaseNowCalls=%d expiredMySqlWrites=%d actionWrites=%d%n",
-            accepted, rejected429, reserveCalls.get(), releaseNowCalls.get(), expiredWrites, actionWrites
-        );
         assertEquals(20, accepted);
         assertEquals(180, rejected429);
         assertEquals(20, reserveCalls.get());
         assertEquals(0, releaseNowCalls.get());
         assertEquals(0, expiredWrites);
         assertEquals(0, actionWrites);
+        assertEquals(16, gate.availablePermits(), "No Semaphore permit leak across accepted and 429 paths");
 
-        // --- 2. Admission backlog SQL sampling cuts 500 hot-path queries to 1 single sample ---
+        // Even while POST /requests is rate-limited (429), a winner with a lost HTTP response can recover via GET /requests/by-key/{key}.
+        var winnerReq = new MockHttpServletRequest();
+        winnerReq.setAttribute("identity", new Auth.Identity(1001L, false));
+        assertEquals(429, assertThrows(Problem.class, () -> api.purchase(new Api.Purchase("rate_req_1", 1L), winnerReq)).status);
+        var recovered = (org.springframework.http.ResponseEntity<?>) api.resultByKey("rate_req_1", 1L, winnerReq);
+        assertEquals(202, recovered.getStatusCode().value());
+        assertEquals("ACCEPTED", ((Trading.Request) recovered.getBody()).state());
+        assertEquals(16, gate.availablePermits());
+
+        // Admission backlog SQL sampling across 500 admitted calls executes 1 single SQL query.
         var fastRedis = mock(StringRedisTemplate.class);
         when(fastRedis.execute(any(DefaultRedisScript.class), anyList(), any(), any())).thenReturn(1L);
         when(fastRedis.hasKey(anyString())).thenReturn(false);
@@ -186,113 +185,155 @@ class HotspotOptimizationTest {
             backlogGate.enter(2000L + i, 1L);
             backlogGate.leave();
         }
-        System.out.printf("METRIC_BACKLOG_SQL: calls=500 sqlQueries=%d%n", backlogSqlCount.get());
-        assertTrue(backlogSqlCount.get() >= 1 && backlogSqlCount.get() <= 2, "Expected 1..2 sampled SQL queries for 500 calls, got " + backlogSqlCount.get());
-
-        // --- 3. Async accepts do NOT block on order consumer's ux_activity FOR UPDATE lock ---
-        var telemetry = new PipelineMetrics();
-        var observedTrading = new Trading(db, tx);
-        ReflectionTestUtils.setField(observedTrading, "telemetry", telemetry);
-        ReflectionTestUtils.setField(observedTrading, "closeTasks", new CloseTasks(db));
-
-        var pool = Executors.newFixedThreadPool(9);
-        try {
-            var consumerHoldingLock = new CountDownLatch(1);
-            var releaseConsumerLock = new CountDownLatch(1);
-            var consumerTask = pool.submit(() -> tx.run(() -> {
-                db.queryForObject("SELECT available FROM ux_activity WHERE id=1 FOR UPDATE", Integer.class);
-                consumerHoldingLock.countDown();
-                try {
-                    releaseConsumerLock.await(5, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-                return null;
-            }));
-            assertTrue(consumerHoldingLock.await(2, TimeUnit.SECONDS));
-
-            var releaseTimer = pool.submit(() -> {
-                try {
-                    Thread.sleep(300);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-                releaseConsumerLock.countDown();
-            });
-
-            long startNs = System.nanoTime();
-            List<Future<Trading.Request>> acceptFutures = new ArrayList<>();
-            for (int i = 1; i <= 40; i++) {
-                final int idx = i;
-                acceptFutures.add(pool.submit(() ->
-                    observedTrading.acceptReserved(5000L + idx, "lock_async_" + idx, 1L, false, "epoch-init-1")
-                ));
-            }
-            int completedBeforeConsumerReleased = 0;
-            long deadline = startNs + TimeUnit.MILLISECONDS.toNanos(250);
-            while (System.nanoTime() < deadline) {
-                int done = 0;
-                for (var f : acceptFutures) {
-                    if (f.isDone()) {
-                        done++;
-                    }
-                }
-                completedBeforeConsumerReleased = done;
-                if (done == 40) {
-                    break;
-                }
-                Thread.sleep(10);
-            }
-            for (var f : acceptFutures) {
-                assertEquals("ACCEPTED", f.get(10, TimeUnit.SECONDS).state());
-            }
-            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
-            consumerTask.get(5, TimeUnit.SECONDS);
-            releaseTimer.get(5, TimeUnit.SECONDS);
-
-            var stages = (Map<String, Object>) telemetry.snapshot().get("stages");
-            var lockStage = (Map<String, Object>) stages.get("ACCEPT_LOCK_QUERY");
-            System.out.printf(
-                "METRIC_LOCK_CONTENTION: accepts=40 completedWhileConsumerHeldLock=%d totalElapsedMs=%d acceptLockQuerySumMs=%.1f%n",
-                completedBeforeConsumerReleased,
-                elapsedMs,
-                ((Number) lockStage.get("sumMs")).doubleValue()
-            );
-            assertEquals(40, completedBeforeConsumerReleased, "All 40 async accepts must complete without waiting on ux_activity FOR UPDATE");
-            assertEquals(0L, ((Number) lockStage.get("count")).longValue());
-            assertInvariantsClean();
-        } finally {
-            pool.shutdownNow();
-        }
+        assertTrue(backlogSqlCount.get() >= 1 && backlogSqlCount.get() <= 2);
+        assertEquals(16, backlogGate.availablePermits());
+        assertInvariantsClean();
     }
 
     @Test
-    void sampledBacklogEnforcesLimitsDegradesBrieflyAndFailsClosedWhenDbUnavailable() {
+    @SuppressWarnings("unchecked")
+    void semaphorePermitsNeverLeakAcrossAllRejectionAndErrorBranches() {
+        var redis = mock(StringRedisTemplate.class);
+        var rateOk = new AtomicBoolean(true);
+        var soldHint = new AtomicBoolean(false);
+        when(redis.execute(any(DefaultRedisScript.class), anyList(), any(), any())).thenAnswer(inv -> rateOk.get() ? 1L : 0L);
+        when(redis.hasKey(anyString())).thenAnswer(inv -> soldHint.get());
+
+        var gate = new Admission(redis, db, 100, 100, 5000, 60);
+        var nextDecision = new Reservations.Decision[] { Reservations.Decision.SOLD_OUT };
+        var reservations = new Reservations(redis, db, trading, tx) {
+            @Override
+            Result reserve(long activity, long user, String requestKey, Instant deadline) {
+                return new Result(nextDecision[0], false, "epoch-init-1");
+            }
+        };
+        var api = new Api(
+            trading,
+            gate,
+            mock(ShopCache.class),
+            mock(Delivery.class),
+            db,
+            mock(BenchmarkReservation.class),
+            reservations,
+            false
+        );
+        var req = new MockHttpServletRequest();
+        req.setAttribute("identity", new Auth.Identity(2001L, false));
+
+        // 1. Invalid input (400)
+        assertEquals(400, assertThrows(Problem.class, () -> api.purchase(new Api.Purchase("bad", 1L), req)).status);
+        assertEquals(16, gate.availablePermits());
+
+        // 2. Rate limited (429)
+        rateOk.set(false);
+        assertEquals(429, assertThrows(Problem.class, () -> api.purchase(new Api.Purchase("permit_req_1", 1L), req)).status);
+        assertEquals(16, gate.availablePermits());
+        rateOk.set(true);
+
+        // 3. Sold-out hint (409)
+        soldHint.set(true);
+        assertEquals(409, assertThrows(Problem.class, () -> api.purchase(new Api.Purchase("permit_req_2", 1L), req)).status);
+        assertEquals(16, gate.availablePermits());
+        soldHint.set(false);
+
+        // 4. Reserve SOLD_OUT (409) & ALREADY_PURCHASED (409)
+        nextDecision[0] = Reservations.Decision.SOLD_OUT;
+        assertEquals(409, assertThrows(Problem.class, () -> api.purchase(new Api.Purchase("permit_req_3", 1L), req)).status);
+        assertEquals(16, gate.availablePermits());
+        nextDecision[0] = Reservations.Decision.ALREADY_PURCHASED;
+        assertEquals(409, assertThrows(Problem.class, () -> api.purchase(new Api.Purchase("permit_req_4", 1L), req)).status);
+        assertEquals(16, gate.availablePermits());
+    }
+
+    @Test
+    void sampledBacklogStrictAgeAndFiveSecondFailClosedAndFailureBackoff() {
         var redis = mock(StringRedisTemplate.class);
         when(redis.execute(any(DefaultRedisScript.class), anyList(), any(), any())).thenReturn(1L);
         when(redis.hasKey(anyString())).thenReturn(false);
 
-        var r = trading.acceptReserved(3001L, "backlog_item_1", 1L, false, "epoch-init-1");
+        // Age boundary: 59s passes, 60s & 120s rejected with BACKLOG_TOO_OLD.
+        var r = trading.acceptReserved(3001L, "backlog_age_1", 1L, false, "epoch-init-1");
+        db.update("UPDATE ux_request SET created_at=? WHERE id=?", Timestamp.from(Instant.now().minusSeconds(58)), r.id());
+        var passGate = new Admission(redis, db, 100, 100, 5000, 60);
+        passGate.enter(3002L, 1L);
+        passGate.leave();
+
         var fullGate = new Admission(redis, db, 100, 100, 1, 60);
         assertEquals("BACKLOG_FULL", assertThrows(Problem.class, () -> fullGate.enter(3002L, 1L)).code);
 
-        db.update("UPDATE ux_request SET created_at=? WHERE id=?", Timestamp.from(Instant.now().minusSeconds(120)), r.id());
-        var ageGate = new Admission(redis, db, 100, 100, 5000, 60);
-        assertEquals("BACKLOG_TOO_OLD", assertThrows(Problem.class, () -> ageGate.enter(3003L, 1L)).code);
+        db.update("UPDATE ux_request SET created_at=? WHERE id=?", Timestamp.from(Instant.now().minusSeconds(61)), r.id());
+        var age60Gate = new Admission(redis, db, 100, 100, 5000, 60);
+        assertEquals("BACKLOG_TOO_OLD", assertThrows(Problem.class, () -> age60Gate.enter(3003L, 1L)).code);
 
-        // Clean request so backlog is healthy, then simulate DB outage -> fail-closed when no fresh snapshot exists.
-        var failDb = new AtomicBoolean(true);
+        // Clean backlog so initial snapshot succeeds, then test strict 5s fail-closed with controllable clock.
+        db.update("UPDATE ux_request SET state='EXPIRED' WHERE id=?", r.id());
+        var clock = new AtomicLong(10_000_000_000L);
+        var failDb = new AtomicBoolean(false);
+        var slowAdvanceNs = new AtomicLong(0L);
+        var dbCalls = new AtomicInteger(0);
         var flakyDb = new JdbcTemplate(source) {
             @Override
             public Map<String, Object> queryForMap(String sql) {
+                dbCalls.incrementAndGet();
+                long advance = slowAdvanceNs.get();
+                if (advance > 0) {
+                    clock.addAndGet(advance);
+                }
                 if (failDb.get()) {
                     throw new DataAccessResourceFailureException("db offline");
                 }
                 return super.queryForMap(sql);
             }
         };
-        var failClosedGate = new Admission(redis, flakyDb, 100, 100, 5000, 60);
-        assertEquals("ADMISSION_UNAVAILABLE", assertThrows(Problem.class, () -> failClosedGate.enter(3004L, 1L)).code);
+        var clockedGate = new Admission(redis, flakyDb, 100, 100, 5000, 60) {
+            @Override
+            long nanoTime() {
+                return clock.get();
+            }
+        };
+
+        // t=10.0s: fresh snapshot succeeds (dbCalls=1)
+        clockedGate.enter(3010L, 1L);
+        clockedGate.leave();
+        assertEquals(1, dbCalls.get());
+
+        // t=14.9s (age 4.9s <= 5.0s): DB fails fast -> degrades to cached snapshot; backoff avoids stampede.
+        failDb.set(true);
+        clock.set(14_900_000_000L);
+        clockedGate.enter(3011L, 1L);
+        clockedGate.leave();
+        assertEquals(2, dbCalls.get());
+
+        // t=14.95s (still within 250ms failure backoff): does NOT hammer failing DB again (dbCalls stays 2).
+        clock.set(14_950_000_000L);
+        clockedGate.enter(3012L, 1L);
+        clockedGate.leave();
+        assertEquals(2, dbCalls.get());
+
+        // t=14.9s + slow 3.0s failing query -> finishes at t=17.9s (actual age 7.9s > 5.0s) -> MUST fail closed!
+        var slowGate = new Admission(redis, flakyDb, 100, 100, 5000, 60) {
+            @Override
+            long nanoTime() {
+                return clock.get();
+            }
+        };
+        failDb.set(false);
+        slowAdvanceNs.set(0L);
+        clock.set(20_000_000_000L);
+        slowGate.enter(3020L, 1L);
+        slowGate.leave();
+
+        failDb.set(true);
+        slowAdvanceNs.set(3_000_000_000L);
+        clock.set(24_900_000_000L);
+        assertEquals("ADMISSION_UNAVAILABLE", assertThrows(Problem.class, () -> slowGate.enter(3021L, 1L)).code);
+        assertEquals(16, slowGate.availablePermits());
+
+        // t=25.1s (age 5.1s > 5.0s): fails closed immediately.
+        slowAdvanceNs.set(0L);
+        clock.set(25_100_000_000L);
+        assertEquals("ADMISSION_UNAVAILABLE", assertThrows(Problem.class, () -> slowGate.enter(3022L, 1L)).code);
+        assertEquals(16, slowGate.availablePermits());
     }
 
     @Test
@@ -317,12 +358,11 @@ class HotspotOptimizationTest {
             }));
             assertTrue(recoveryLocked.await(2, TimeUnit.SECONDS));
 
-            // Old-epoch async accept arrives during recovery -> must wait on ux_reservation_epoch and then fail fenced.
             var lateAccept = pool.submit(() ->
                 trading.acceptReserved(6001L, "phantom_old_epoch", 1L, false, "epoch-init-1")
             );
             Thread.sleep(150);
-            assertFalse(lateAccept.isDone(), "Async accept must be blocked while recovery holds ux_reservation_epoch FOR UPDATE");
+            assertFalse(lateAccept.isDone(), "Async accept must block while recovery holds ux_reservation_epoch FOR UPDATE");
 
             finishRecovery.countDown();
             recovery.get(5, TimeUnit.SECONDS);
@@ -338,7 +378,7 @@ class HotspotOptimizationTest {
     }
 
     @Test
-    void concurrentAsyncAcceptAdjudicateAndOrderConsumerPreserveZeroViolations() throws Exception {
+    void concurrentAsyncAcceptAndAdjudicationConvergeCleanlyBeforeOrderProcessing() throws Exception {
         var pool = Executors.newFixedThreadPool(6);
         try {
             for (int i = 0; i < 40; i++) {
