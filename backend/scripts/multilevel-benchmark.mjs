@@ -50,7 +50,7 @@ async function launch(index) {
   catch(error) {if(error.message.includes('already in use')) throw error;}
   const fd=openSync(path.join(dir,`server-${index}.log`),'a',0o600);
   const java=process.env.JAVA_HOME?path.join(process.env.JAVA_HOME,'bin/java'):'java';
-  const child=spawn(java,['-Xmx384m','-jar','target/life-choice-backend-1.0.0.jar',`--server.port=${18093+index}`,
+  const child=spawn(java,['-Xmx384m','-jar','target/eventflow-backend-1.0.0.jar',`--server.port=${18093+index}`,
     '--upgrade.benchmark=true','--upgrade.jobs=false','--upgrade.rocketmq.create-topics=false',
     `--spring.data.redis.database=${process.env.UPGRADE_TEST_REDIS_DB??13}`],
     {cwd:root,env:{...process.env,UPGRADE_DB_URL:process.env.UPGRADE_TEST_DB_URL},stdio:['ignore',fd,fd]});
@@ -95,7 +95,7 @@ try {
     }
   }
   save(path.join(dir,'environment.json'),{date:new Date().toISOString(),node:process.version,platform:os.platform(),arch:os.arch(),cpu:os.cpus()[0]?.model,
-    manifest:sourceManifest(),jarSha256:createHash('sha256').update(readFileSync(path.join(root,'target/life-choice-backend-1.0.0.jar'))).digest('hex'),authMode,shopCount,distribution,warmupSeconds,modes,cpuCount:os.cpus().length,totalMemory:os.totalmem(),hostLoad:os.loadavg(),instances:2,heapPerInstance:'384m',concurrency,seconds,rounds,smoke,syntheticUsers:userAuthorizations.length,invalidationObservedMs,
+    manifest:sourceManifest(),jarSha256:createHash('sha256').update(readFileSync(path.join(root,'target/eventflow-backend-1.0.0.jar'))).digest('hex'),authMode,shopCount,distribution,warmupSeconds,modes,cpuCount:os.cpus().length,totalMemory:os.totalmem(),hostLoad:os.loadavg(),instances:2,heapPerInstance:'384m',concurrency,seconds,rounds,smoke,syntheticUsers:userAuthorizations.length,invalidationObservedMs,
     scope:'Closed-loop authenticated HTTP on one host; successful shop reads only. Not maximum capacity or order TPS. Bearer mode excludes cookie session database lookup; cookie mode includes it.'});
   for(let round=0;round<rounds;round++) for(let offset=0;offset<modes.length;offset++) {
     const mode=modes[(round+offset)%modes.length];

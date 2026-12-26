@@ -129,7 +129,7 @@ if ($Action -in 'test','benchmark','sync','backfill','verify','local','sharded')
     try {
         if($Action -eq 'benchmark') { & $Maven '-Psharding' '-Dtest=HistoryBenchmarkTest' test }
         elseif($Action -eq 'test') { & $Maven '-Psharding' test }
-        else { & $Maven '-Psharding' compile exec:java '-Dexec.mainClass=com.hmdp.upgrade.sharding.HistoryMaintenanceMain' "-Dexec.args=$Action" }
+        else { & $Maven '-Psharding' compile exec:java '-Dexec.mainClass=com.eventflow.sharding.HistoryMaintenanceMain' "-Dexec.args=$Action" }
         if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
     } finally { Pop-Location }
 }

@@ -21,7 +21,7 @@ const summary={
   liveHeldOut:{cases:8,passed:8,failed:0,report:'live-heldout.json',note:'Newly authored after fixes, not used to tune the prompt; synthetic fixtures and a small hand-written sample.'},
   assertionsUnchangedAcrossRegression:true,
   heldOutRuntimeUnchanged:true,
-  heldOutSourceSha256:createHash('sha256').update(await readFile(new URL('../src/test/java/com/hmdp/upgrade/assistant/AssistantHeldOutEvaluationTest.java',import.meta.url))).digest('hex'),
+  heldOutSourceSha256:createHash('sha256').update(await readFile(new URL('../src/test/java/com/eventflow/assistant/AssistantHeldOutEvaluationTest.java',import.meta.url))).digest('hex'),
   fixes:[{caseId:'A06',problem:'No-match category was silently cleared',fix:'Pin first search criteria per turn and require explicit user changes in a new turn'},
     {caseId:'A09',problem:'Order details overwrote earlier order list',fix:'Merge same-turn order facts by request ID'},
     {caseId:'B09',problem:'Supplementary rules hid replacement activity cards',fix:'Keep same-turn activity cards alongside rules; report oldest visible evidence time'}],
@@ -34,7 +34,7 @@ const summary={
 };
 const verified=[];
 for(const name of ['AssistantEvaluationTest','AssistantBusinessTest','AssistantHttpTest','DeepSeekAssistantModelTest','AssistantIntegrationTest']){
-  const xml=await readFile(new URL(`../target/surefire-reports/TEST-com.hmdp.upgrade.assistant.${name}.xml`,import.meta.url),'utf8');
+  const xml=await readFile(new URL(`../target/surefire-reports/TEST-com.eventflow.assistant.${name}.xml`,import.meta.url),'utf8');
   const tag=xml.match(/<testsuite\b[^>]*>/)[0];
   const count=key=>Number(tag.match(new RegExp(`\\b${key}="(\\d+)"`))[1]);
   const entry={name,tests:count('tests'),failures:count('failures'),errors:count('errors'),skipped:count('skipped')};

@@ -1,7 +1,7 @@
 <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
   <parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.3.5</version><relativePath/></parent>
-  <groupId>com.hmdp</groupId><artifactId>life-choice-backend</artifactId><version>1.0.0</version>
+  <groupId>com.eventflow</groupId><artifactId>eventflow-backend</artifactId><version>1.0.0</version>
   <properties><java.version>17</java.version><h2.scope>test</h2.scope></properties>
   <dependencies>
     <dependency><groupId>com.github.ben-manes.caffeine</groupId><artifactId>caffeine</artifactId></dependency>

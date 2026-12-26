@@ -44,7 +44,7 @@ function Halt($name) {
     $ownedPid=[int](Get-Content $pidFile)
     $process=Get-CimInstance Win32_Process -Filter "ProcessId=$ownedPid" -ErrorAction SilentlyContinue
     if(!$process) {return}
-    $expected=if($name -eq 'backend'){'life-choice-backend'}elseif($name -eq 'kafka'){'kafka.Kafka'}else{'redis-server'}
+    $expected=if($name -eq 'backend'){'eventflow-backend'}elseif($name -eq 'kafka'){'kafka.Kafka'}else{'redis-server'}
     if(!$process.CommandLine.Contains($expected)) {throw "PID ownership changed for $name; refusing to stop."}
     Stop-Process -Id $ownedPid
     Wait-Process -Id $ownedPid -Timeout 15 -ErrorAction SilentlyContinue
@@ -122,7 +122,7 @@ if($Action -in 'start','start-backend') {
     $env:REDIS_PORT='36380';$env:REDIS_PASSWORD=$secrets.redisPassword
     $env:ROCKETMQ_NAMESERVER='127.0.0.1:39876';$env:UPGRADE_TOPIC='qupiao-integration-orders';$env:UPGRADE_GROUP='qupiao-integration-orders-v1'
     $env:APP_AUTH_SECRET=$secrets.authSecret;$env:SANDBOX_PAYMENTS='true';$env:PLANNING_MODE='disabled';$env:SERVER_PORT='38093'
-    $jar=Join-Path $project 'backend/target/life-choice-backend-1.0.0.jar'
+    $jar=Join-Path $project 'backend/target/eventflow-backend-1.0.0.jar'
     $ready=$false
     for($attempt=1;$attempt -le 3;$attempt++) {
         Launch 'backend' $java @('-Xms128m','-Xmx768m','-jar',('"'+$jar+'"'),'--upgrade.benchmark=true','--upgrade.demo-data=true') 38093

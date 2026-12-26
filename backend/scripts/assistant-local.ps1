@@ -101,7 +101,7 @@ if($Action -in 'start','start-backend','verify'){
         Push-Location (Join-Path $project 'backend')
         try {& $maven ('-Dmaven.repo.local='+(Join-Path $env:USERPROFILE '.m2/repository')) -s (Join-Path $state 'maven-settings.xml') -o -Psharding '-Dtest=AssistantIntegrationTest' test *> (Join-Path $state 'test-integration.log');$code=$LASTEXITCODE;Get-Content -LiteralPath (Join-Path $state 'test-integration.log') -Tail 20;exit $code}finally{Pop-Location}
     }
-    $backend=Join-Path $project 'backend/target/life-choice-backend-1.0.0.jar'
+    $backend=Join-Path $project 'backend/target/eventflow-backend-1.0.0.jar'
     if(!(Test-Path -LiteralPath $backend)){throw 'Package the backend before starting it.'}
     Launch 'backend' (Join-Path $JavaHome 'bin/java.exe') @('-Xmx384m','-Dfile.encoding=UTF-8','-jar',(Quote $backend),'--upgrade.demo-data=true') 8193 $project
     $env:DEV_PORT='4286';$env:API_TARGET='http://127.0.0.1:8193';$env:VITE_SANDBOX_PAYMENTS='true'

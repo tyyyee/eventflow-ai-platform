@@ -37,7 +37,7 @@ export async function start(log,extra=[]) {
   catch(error) {if(error.message.includes('already in use')) throw error;}
   mkdirSync(path.dirname(log),{recursive:true});const fd=openSync(log,'a',0o600);
   const java=process.env.JAVA_HOME?path.join(process.env.JAVA_HOME,'bin/java'):'java';
-  const child=spawn(java,['-Xmx384m','-jar','target/life-choice-backend-1.0.0.jar','--upgrade.benchmark=true',`--server.port=${new URL(base).port}`,...extra],{cwd:root,env:process.env,stdio:['ignore',fd,fd]});
+  const child=spawn(java,['-Xmx384m','-jar','target/eventflow-backend-1.0.0.jar','--upgrade.benchmark=true',`--server.port=${new URL(base).port}`,...extra],{cwd:root,env:process.env,stdio:['ignore',fd,fd]});
   closeSync(fd);
   for(let i=0;i<120;i++) {
     if(child.exitCode!==null) throw new Error(`Application exited: ${child.exitCode}; inspect ${log}`);

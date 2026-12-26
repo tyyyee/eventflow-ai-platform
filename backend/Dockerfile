@@ -10,7 +10,7 @@ FROM eclipse-temurin:17-jre-alpine
 RUN addgroup -S app && adduser -S -G app app
 WORKDIR /app
 RUN mkdir -p /app/data/media && chown -R app:app /app/data
-COPY --from=build /workspace/target/life-choice-backend-1.0.0.jar app.jar
+COPY --from=build /workspace/target/eventflow-backend-1.0.0.jar app.jar
 USER app
 EXPOSE 8093
 ENTRYPOINT ["java", "-jar", "/app/app.jar", "--upgrade.demo-data=true"]

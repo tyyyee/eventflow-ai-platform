@@ -111,4 +111,4 @@ management:
       enabled: true
   metrics:
     tags:
-      application: life-choice-backend
+      application: eventflow-backend

@@ -79,7 +79,7 @@ if($Action -in 'test','maintain','run'){
         $env:SPRING_DATA_REDIS_CONNECT_TIMEOUT='5s';$env:SPRING_DATA_REDIS_TIMEOUT='1s'
         $env:ROCKETMQ_NAMESERVER='127.0.0.1:39876';$env:UPGRADE_TOPIC='qupiao-core32-inactive-legacy'
         $env:APP_AUTH_SECRET=$integrationSecrets.authSecret;$env:SANDBOX_PAYMENTS='true';$env:PLANNING_MODE='disabled';$env:SERVER_PORT='38193'
-        $jar=Join-Path $project 'backend/target/life-choice-backend-1.0.0.jar';$sha=(Get-FileHash $jar -Algorithm SHA256).Hash.Substring(0,12).ToLowerInvariant();$copy=Join-Path $state "core-backend-$sha.jar"
+        $jar=Join-Path $project 'backend/target/eventflow-backend-1.0.0.jar';$sha=(Get-FileHash $jar -Algorithm SHA256).Hash.Substring(0,12).ToLowerInvariant();$copy=Join-Path $state "core-backend-$sha.jar"
         if(!(Test-Path $copy)){Copy-Item $jar $copy}
         $probe=[Net.Sockets.TcpClient]::new();try{$probe.Connect('127.0.0.1',38193);throw 'Port 38193 is already occupied.'}catch [Net.Sockets.SocketException]{}finally{$probe.Dispose()}
         $process=Start-Process (Join-Path $JavaHome 'bin/java.exe') -ArgumentList @('-Xms128m','-Xmx768m','-jar',('"'+$copy+'"'),'--upgrade.benchmark=true','--upgrade.demo-data=true') -WorkingDirectory $state -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $state 'backend.stdout.log') -RedirectStandardError (Join-Path $state 'backend.stderr.log')
@@ -87,6 +87,6 @@ if($Action -in 'test','maintain','run'){
         for($poll=0;$poll -lt 100;$poll++){try{if((Invoke-RestMethod http://127.0.0.1:38193/actuator/health/readiness -TimeoutSec 2).status -eq 'UP'){Write-Output 'Core backend ready at http://127.0.0.1:38193';exit 0}}catch{};if($process.HasExited){throw 'Core backend exited; inspect .local/core32/backend.stdout.log'};Start-Sleep -Milliseconds 400};throw 'Core backend readiness timeout.'
     }
     $maven=Get-ChildItem (Join-Path $env:USERPROFILE '.m2/wrapper/dists/apache-maven-3.9.9') -Recurse -Filter mvn.cmd | Select-Object -First 1 -ExpandProperty FullName
-    Push-Location (Join-Path $project 'backend');try{if($Action -eq 'test'){& $maven -Psharding '-Dtest=Core32*Test' test}else{& $maven -Psharding compile exec:java '-Dexec.mainClass=com.hmdp.upgrade.core32.CoreMain' "-Dexec.args=$Command"};if($LASTEXITCODE -ne 0){throw 'Core sharding command failed.'}}finally{Pop-Location}
+    Push-Location (Join-Path $project 'backend');try{if($Action -eq 'test'){& $maven -Psharding '-Dtest=Core32*Test' test}else{& $maven -Psharding compile exec:java '-Dexec.mainClass=com.eventflow.core32.CoreMain' "-Dexec.args=$Command"};if($LASTEXITCODE -ne 0){throw 'Core sharding command failed.'}}finally{Pop-Location}
 }
 if($Action -in 'init','start','status'){foreach($spec in $specs){try{Write-Output "$($spec.name): $(Sql (Join-Path $state $spec.name) 'SELECT VERSION(),@@port,@@server_uuid;')"}catch{Write-Output "$($spec.name): stopped"}}}
