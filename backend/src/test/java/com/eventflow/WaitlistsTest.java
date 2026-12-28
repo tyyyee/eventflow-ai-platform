@@ -27,7 +27,7 @@ class WaitlistsTest {
         service.promote(claim);
         verify(trading,never()).acceptReserved(anyLong(),anyString(),anyLong(),anyBoolean(),anyString());
         verifyNoInteractions(admission);
-        verify(db).update("UPDATE ux_waitlist SET state=?,updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND state='PROMOTING'","EXPIRED","wait-id");
+        verify(db).update("UPDATE ux_waitlist SET state=?,updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND state='PROMOTING' AND authorization_id IS NULL","EXPIRED","wait-id");
     }
     @Test void definiteRejectionReleasesOnlyItsEpoch() {
         when(reservations.reserve(eq(100L),eq(7L),eq("wait_key"),any())).thenReturn(new Reservations.Result(Reservations.Decision.ADMITTED,true,"epoch-1"));

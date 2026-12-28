@@ -79,6 +79,12 @@ upgrade:
     batch: ${RECONCILIATION_BATCH:50}
     partitions-per-tick: ${RECONCILIATION_PARTITIONS_PER_TICK:4}
     interval-ms: ${RECONCILIATION_INTERVAL_MS:5000}
+  mandates:
+    enabled: ${MANDATES_ENABLED:false}
+    drain-enabled: ${MANDATES_DRAIN_ENABLED:false}
+    batch: ${MANDATES_BATCH:20}
+    lease-seconds: ${MANDATES_LEASE_SECONDS:30}
+    max-unknown-checks: ${MANDATES_MAX_UNKNOWN_CHECKS:10}
   rate-user: 5
   rate-activity: 200
   backlog-limit: 5000

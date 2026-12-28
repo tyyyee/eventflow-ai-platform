@@ -41,6 +41,9 @@ public class Api {
     }
     private ResponseEntity<?> submit(Purchase body, long user, boolean sync) {
         Trading.validate(body.requestId(), body.activityId());
+        if (Trading.isReservedMandateKey(body.requestId())) {
+            throw new Problem(400, "RESERVED_PREFIX");
+        }
         try {
             telemetry.measure(ADMISSION, () -> {
                 gate.enter(user, body.activityId());
@@ -141,7 +144,7 @@ public class Api {
     @GetMapping("/requests/{id}/order") public Object order(@PathVariable String id,HttpServletRequest req) { return trading.order(user(req),id); }
     @PostMapping("/requests/{id}/{action:confirm|cancel}")
     public Object change(@PathVariable String id,@PathVariable String action,HttpServletRequest req) {
-        return trading.transition(user(req),id,action);
+        return trading.transitionExternal(user(req),id,action);
     }
     @GetMapping("/shops/{id}") public Object shop(@PathVariable long id) {
         var result=shops.get(id);if(result==null) throw new Problem(404,"SHOP_NOT_FOUND");return result;

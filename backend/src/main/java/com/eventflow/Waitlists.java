@@ -25,6 +25,7 @@ public class Waitlists {
     private final Trading trading;
     private final boolean jobs;
     @Value("${upgrade.core32.enabled:false}") private boolean core32;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) private TradeMandates tradeMandates;
 
     Waitlists(JdbcTemplate db,Transactions tx,Reservations reservations,Admission admission,Trading trading,
               @Value("${upgrade.jobs:true}") boolean jobs) {
@@ -47,11 +48,19 @@ public class Waitlists {
             db.update("INSERT INTO ux_waitlist(id,activity_id,user_id,state,request_key,created_at,updated_at) VALUES(?,?,?,'WAITING',?,?,?)",
                 id,activity,user,key,Timestamp.from(created),Timestamp.from(created));
         } catch(DuplicateKeyException replay) {
-            var existing=db.queryForList("SELECT id,state FROM ux_waitlist WHERE user_id=? AND activity_id=?",user,activity);
+            var existing=db.queryForList("SELECT id,state,authorization_id FROM ux_waitlist WHERE user_id=? AND activity_id=?",user,activity);
             if(existing.isEmpty()) throw replay;
             String state=(String)existing.get(0).get("state");id=(String)existing.get(0).get("id");
-            if("CANCELLED".equals(state) || "EXPIRED".equals(state))
-                db.update("UPDATE ux_waitlist SET state='WAITING',promoted_request_id=NULL,request_key=?,created_at=?,updated_at=? WHERE id=?",key,Timestamp.from(created),Timestamp.from(created),id);
+            Object oldAuth=existing.get(0).get("authorization_id");
+            if(oldAuth!=null) {
+                if(!"CANCELLED".equals(state) && !"EXPIRED".equals(state)) throw new Problem(409,"WAITLIST_EXISTS");
+                var authRows=db.queryForList("SELECT state FROM ux_trade_authorization WHERE id=?",oldAuth);
+                if(!authRows.isEmpty() && TradeMandates.OPEN_STATES.contains(authRows.get(0).get("state").toString()))
+                    throw new Problem(409,"MANDATE_EXISTS");
+                db.update("UPDATE ux_waitlist SET state='WAITING',authorization_id=NULL,promoted_request_id=NULL,request_key=?,created_at=?,updated_at=? WHERE id=? AND state IN ('CANCELLED','EXPIRED')",key,Timestamp.from(created),Timestamp.from(created),id);
+            } else if("CANCELLED".equals(state) || "EXPIRED".equals(state)) {
+                db.update("UPDATE ux_waitlist SET state='WAITING',promoted_request_id=NULL,request_key=?,created_at=?,updated_at=? WHERE id=? AND authorization_id IS NULL",key,Timestamp.from(created),Timestamp.from(created),id);
+            }
         }
         return get(user,id);
     }
@@ -69,8 +78,11 @@ public class Waitlists {
         return list(user).items().stream().filter(x->x.id().equals(id)).findFirst().orElseThrow(()->new Problem(404,"WAITLIST_NOT_FOUND"));
     }
     public Entry cancel(long user,String id) {
-        int changed=db.update("UPDATE ux_waitlist SET state='CANCELLED',updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND user_id=? AND state='WAITING'",id,user);
+        int changed=db.update("UPDATE ux_waitlist SET state='CANCELLED',updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND user_id=? AND state='WAITING' AND authorization_id IS NULL",id,user);
         if(changed==0) {
+            var check=db.queryForList("SELECT authorization_id,state FROM ux_waitlist WHERE id=? AND user_id=?",id,user);
+            if(!check.isEmpty() && check.get(0).get("authorization_id")!=null)
+                throw new Problem(409,"MANDATE_MANAGED_WAITLIST");
             Entry current=get(user,id);
             if(!"CANCELLED".equals(current.state())) throw new Problem(409,"WAITLIST_TERMINAL");
         }
@@ -84,23 +96,75 @@ public class Waitlists {
     @Scheduled(fixedDelay=1000)
     public void promote() {
         if(!jobs||core32) return;
-        db.update("UPDATE ux_waitlist SET state='WAITING',updated_at=CURRENT_TIMESTAMP(3) WHERE state='PROMOTING' AND updated_at<DATE_SUB(CURRENT_TIMESTAMP(3),INTERVAL 30 SECOND)");
-        for(int i=0;i<20;i++) {
-            Claim claim=claim();if(claim==null) break;
-            promote(claim);
+        Timestamp staleBefore=Timestamp.from(now().minusSeconds(30));
+        db.update("UPDATE ux_waitlist SET state='WAITING',updated_at=CURRENT_TIMESTAMP(3) WHERE state='PROMOTING' AND authorization_id IS NULL AND updated_at<?",staleBefore);
+        if(tradeMandates!=null && tradeMandates.shouldSweep()) {
+            tradeMandates.sweepExpiriesAndRecover();
         }
-        db.update("UPDATE ux_waitlist w JOIN ux_activity a ON a.id=w.activity_id SET w.state='EXPIRED',w.updated_at=CURRENT_TIMESTAMP(3) WHERE w.state='WAITING' AND a.ends_at<=CURRENT_TIMESTAMP(3)");
+        promoteSharedBatch(20);
+        db.update("UPDATE ux_waitlist SET state='EXPIRED',updated_at=CURRENT_TIMESTAMP(3) WHERE state='WAITING' AND authorization_id IS NULL AND activity_id IN (SELECT id FROM ux_activity WHERE ends_at<=CURRENT_TIMESTAMP(3))");
     }
-    private Claim claim() {
+    int promoteSharedBatch(int limit) {
+        int processed=0;
+        var skipped=new java.util.HashSet<String>();
+        boolean includeMandates=tradeMandates!=null && tradeMandates.isAcceptingNew();
+        for(int i=0;i<limit;i++) {
+            var candidates=listCandidates(includeMandates,skipped,Math.min(50,Math.max(limit,20)));
+            if(candidates.isEmpty()) break;
+            boolean picked=false;
+            for(var row:candidates) {
+                String wlId=(String)row.get("id");
+                String authId=(String)row.get("authorization_id");
+                if(authId==null) {
+                    Claim claim=claimOrdinary(wlId);
+                    if(claim!=null) { skipped.add(wlId);promote(claim);processed++;picked=true;break; }
+                    skipped.add(wlId);
+                } else {
+                    if(tradeMandates!=null && tradeMandates.tryClaimAndExecute(authId)) {
+                        skipped.add(wlId);processed++;picked=true;break;
+                    }
+                    skipped.add(wlId);
+                }
+            }
+            if(!picked) break;
+        }
+        return processed;
+    }
+    private List<java.util.Map<String,Object>> listCandidates(boolean includeMandates,java.util.Set<String> skipped,int fetchLimit) {
+        // Lock-free candidate read in FIFO order so delegated rows are never locked after ux_activity.
+        String sql=includeMandates ? """
+            SELECT w.id,w.authorization_id FROM ux_waitlist w
+            JOIN ux_activity a ON a.id=w.activity_id
+            LEFT JOIN ux_trade_authorization m ON m.id=w.authorization_id
+            WHERE w.state='WAITING' AND a.available>0 AND a.ends_at>CURRENT_TIMESTAMP(3)
+              AND (w.authorization_id IS NULL OR (
+                m.state='ACTIVE' AND m.cancel_requested_at IS NULL
+                AND m.expires_at>CURRENT_TIMESTAMP(3)
+                AND (m.next_retry_at IS NULL OR m.next_retry_at<=CURRENT_TIMESTAMP(3))
+                AND a.price_cents<=m.max_amount_cents
+              ))
+            ORDER BY w.created_at,w.id LIMIT ?
+            """ : """
+            SELECT w.id,w.authorization_id FROM ux_waitlist w
+            JOIN ux_activity a ON a.id=w.activity_id
+            WHERE w.state='WAITING' AND w.authorization_id IS NULL
+              AND a.available>0 AND a.ends_at>CURRENT_TIMESTAMP(3)
+            ORDER BY w.created_at,w.id LIMIT ?
+            """;
+        var rows=db.queryForList(sql,fetchLimit+skipped.size());
+        return rows.stream().filter(r->!skipped.contains((String)r.get("id"))).toList();
+    }
+    private Claim claimOrdinary(String waitlistId) {
         return tx.run(()->{
             var rows=db.queryForList("""
                 SELECT w.id,w.activity_id,w.user_id,w.request_key FROM ux_waitlist w
                 JOIN ux_activity a ON a.id=w.activity_id
-                WHERE w.state='WAITING' AND a.available>0 AND a.ends_at>CURRENT_TIMESTAMP(3)
-                ORDER BY w.created_at,w.id LIMIT 1 FOR UPDATE SKIP LOCKED
-                """);
+                WHERE w.id=? AND w.authorization_id IS NULL AND w.state='WAITING'
+                  AND a.available>0 AND a.ends_at>CURRENT_TIMESTAMP(3)
+                FOR UPDATE SKIP LOCKED
+                """,waitlistId);
             if(rows.isEmpty()) return null;var row=rows.get(0);String id=(String)row.get("id");
-            if(db.update("UPDATE ux_waitlist SET state='PROMOTING',updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND state='WAITING'",id)!=1) return null;
+            if(db.update("UPDATE ux_waitlist SET state='PROMOTING',updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND state='WAITING' AND authorization_id IS NULL",id)!=1) return null;
             return new Claim(id,((Number)row.get("activity_id")).longValue(),((Number)row.get("user_id")).longValue(),(String)row.get("request_key"));
         });
     }
@@ -137,10 +201,10 @@ public class Waitlists {
     }
     private void promoted(Claim claim,Trading.Request request) {
         String state=("ACCEPTED".equals(request.state()) || "SUCCEEDED".equals(request.state()))?"PROMOTED":"EXPIRED";
-        db.update("UPDATE ux_waitlist SET state=?,promoted_request_id=?,updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND state='PROMOTING'",state,request.id(),claim.id());
+        db.update("UPDATE ux_waitlist SET state=?,promoted_request_id=?,updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND state='PROMOTING' AND authorization_id IS NULL",state,request.id(),claim.id());
     }
-    private void waiting(String id) { db.update("UPDATE ux_waitlist SET state='WAITING',updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND state='PROMOTING'",id); }
-    private void terminal(String id,String state) { db.update("UPDATE ux_waitlist SET state=?,updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND state='PROMOTING'",state,id); }
+    private void waiting(String id) { db.update("UPDATE ux_waitlist SET state='WAITING',updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND state='PROMOTING' AND authorization_id IS NULL",id); }
+    private void terminal(String id,String state) { db.update("UPDATE ux_waitlist SET state=?,updated_at=CURRENT_TIMESTAMP(3) WHERE id=? AND state='PROMOTING' AND authorization_id IS NULL",state,id); }
 }
 
 @RestController

@@ -37,8 +37,19 @@ public class Payments {
     }
 
     public Map<String, Object> create(long user, String request) {
+        return createInternal(user, request, false);
+    }
+
+    Map<String, Object> createForMandate(long user, String request) {
+        return createInternal(user, request, true);
+    }
+
+    private Map<String, Object> createInternal(long user, String request, boolean internalMandate) {
         if (coreModeGate != null) {
             coreModeGate.legacy();
+        }
+        if (!internalMandate && Trading.isReservedMandateRequestKey(trading.requestKeyOf(user, request))) {
+            throw new Problem(403, "MANDATE_MANAGED_PAYMENT");
         }
         return tx.run(() -> {
             lock(request, user);
@@ -78,13 +89,27 @@ public class Payments {
 
     // Authenticated sandbox callback: channelId is a stable provider transaction identifier.
     public Map<String, Object> received(long user, String payment, String channelId, int amount) {
+        return receivedInternal(user, payment, channelId, amount, false);
+    }
+
+    Map<String, Object> receivedFromMandateLedger(long user, String payment, String channelId, int amount) {
+        return receivedInternal(user, payment, channelId, amount, true);
+    }
+
+    private Map<String, Object> receivedInternal(long user, String payment, String channelId, int amount, boolean internalMandate) {
         if (coreModeGate != null) {
             coreModeGate.legacy();
         }
         if (channelId == null || !channelId.matches("[A-Za-z0-9_-]{8,64}")) {
             throw new Problem(400, "INVALID_CHANNEL_ID");
         }
+        if (!internalMandate && Trading.isReservedMandateChannelId(channelId)) {
+            throw new Problem(400, "RESERVED_PREFIX");
+        }
         var initial = get(user, payment);
+        if (!internalMandate && Trading.isReservedMandateRequestKey(trading.requestKeyOf(user, (String) initial.get("request_id")))) {
+            throw new Problem(403, "MANDATE_MANAGED_PAYMENT");
+        }
         return tx.run(() -> {
             lock((String) initial.get("request_id"), user);
             db.queryForList("SELECT id FROM ux_payment WHERE id=? FOR UPDATE", payment);

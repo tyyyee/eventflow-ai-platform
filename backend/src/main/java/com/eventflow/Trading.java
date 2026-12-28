@@ -30,6 +30,30 @@ public class Trading {
 
     public record Event(int schemaVersion, String eventId, String requestId, long activityId) {}
 
+    private record RequestRow(Request request, String requestKey, Integer mandateMaxAmountCents) {}
+
+    static final String MANDATE_REQUEST_PREFIX = "agt_r_";
+    static final String MANDATE_CHANNEL_PREFIX = "agt_c_";
+    static final String MANDATE_WAITLIST_PREFIX = "agt_w_";
+
+    static boolean isReservedMandateRequestKey(String key) {
+        return key != null && key.toLowerCase(java.util.Locale.ROOT).startsWith(MANDATE_REQUEST_PREFIX);
+    }
+
+    static boolean isReservedMandateChannelId(String channelId) {
+        return channelId != null && channelId.toLowerCase(java.util.Locale.ROOT).startsWith(MANDATE_CHANNEL_PREFIX);
+    }
+
+    static boolean isReservedMandateKey(String key) {
+        if (key == null) {
+            return false;
+        }
+        String lower = key.toLowerCase(java.util.Locale.ROOT);
+        return lower.startsWith(MANDATE_REQUEST_PREFIX)
+            || lower.startsWith(MANDATE_CHANNEL_PREFIX)
+            || lower.startsWith(MANDATE_WAITLIST_PREFIX);
+    }
+
     @Autowired(required = false)
     private PipelineMetrics telemetry = new PipelineMetrics();
 
@@ -153,20 +177,48 @@ public class Trading {
         }
     }
 
-    private List<Request> requests(String suffix, Object... args) {
+    private List<RequestRow> requestRows(String suffix, Object... args) {
         return telemetry.measure(SQL_REQUEST_READ, () -> db.query(
             "SELECT * FROM ux_request " + suffix,
-            (r, n) -> new Request(
-                r.getString("id"),
-                r.getLong("user_id"),
-                r.getLong("activity_id"),
-                r.getString("payload_hash"),
-                r.getString("state"),
-                r.getString("reason"),
-                r.getTimestamp("deadline").toInstant()
-            ),
+            (r, n) -> {
+                Integer mandateMax = null;
+                var meta = r.getMetaData();
+                // Legacy H2 tests prior to V23 may omit mandate_max_amount_cents; read safely when present.
+                for (int i = 1; i <= meta.getColumnCount(); i++) {
+                    if ("mandate_max_amount_cents".equalsIgnoreCase(meta.getColumnLabel(i))) {
+                        Object raw = r.getObject(i);
+                        mandateMax = raw == null ? null : ((Number) raw).intValue();
+                        break;
+                    }
+                }
+                return new RequestRow(
+                    new Request(
+                        r.getString("id"),
+                        r.getLong("user_id"),
+                        r.getLong("activity_id"),
+                        r.getString("payload_hash"),
+                        r.getString("state"),
+                        r.getString("reason"),
+                        r.getTimestamp("deadline").toInstant()
+                    ),
+                    r.getString("request_key"),
+                    mandateMax
+                );
+            },
             args
         ));
+    }
+
+    private List<Request> requests(String suffix, Object... args) {
+        return requestRows(suffix, args).stream().map(RequestRow::request).toList();
+    }
+
+    String requestKeyOf(long user, String id) {
+        var rows = requestRows("WHERE id=? AND user_id=?", id, user);
+        if (rows.isEmpty()) {
+            throw new Problem(404, "REQUEST_NOT_FOUND");
+        }
+        return rows.get(0).requestKey();
     }
 
     public Request existing(long user, String key, long activity) {
@@ -224,28 +276,79 @@ public class Trading {
     }
 
     private Request accept(long user, String key, long activity, boolean synchronous, String epoch) {
-        return telemetry.measure(ACCEPT_TX, () -> acceptTransaction(user, key, activity, synchronous, epoch));
+        if (isReservedMandateKey(key)) {
+            throw new Problem(400, "RESERVED_PREFIX");
+        }
+        return telemetry.measure(ACCEPT_TX, () -> acceptTransaction(user, key, activity, synchronous, epoch, null, null, null));
     }
 
-    private Request acceptTransaction(long user, String key, long activity, boolean synchronous, String epoch) {
+    Request acceptReservedMandate(
+        long user,
+        String key,
+        long activity,
+        String epoch,
+        int maxAmountCents,
+        java.util.function.Consumer<Map<String, Object>> beforeWriteCheck,
+        java.util.function.Consumer<Request> afterAcceptInTx
+    ) {
+        if (epoch == null) {
+            throw new Problem(503, "RESERVATION_RECOVERY_REQUIRED");
+        }
+        if (!isReservedMandateRequestKey(key) || maxAmountCents <= 0) {
+            throw new Problem(400, "INVALID_MANDATE_REQUEST");
+        }
+        return telemetry.measure(
+            ACCEPT_TX,
+            () -> acceptTransaction(user, key, activity, false, epoch, maxAmountCents, beforeWriteCheck, afterAcceptInTx)
+        );
+    }
+
+    private Request acceptTransaction(
+        long user,
+        String key,
+        long activity,
+        boolean synchronous,
+        String epoch,
+        Integer mandateMaxAmountCents,
+        java.util.function.Consumer<Map<String, Object>> beforeWriteCheck,
+        java.util.function.Consumer<Request> afterAcceptInTx
+    ) {
         legacy();
         validate(key, activity);
         String payloadHash = hash(activity);
         try {
             return tx.run(() -> {
-                // Strict lock DAG order: ux_reservation_epoch (S) -> ux_activity (X only if sync) -> ux_request.
-                if (epoch != null && !verifyEpochShared(activity, epoch)) {
-                    throw new Problem(503, "RESERVATION_EPOCH_CHANGED");
-                }
+                // Strict lock DAG order: (mandate auth -> exec -> waitlist) -> ux_reservation_epoch (S) -> ux_activity (X only if sync) -> ux_request.
                 Map<String, Object> a;
-                if (synchronous) {
-                    a = activity(activity, ACCEPT_LOCK_QUERY);
-                    telemetry.untilTransactionCompletion(ACCEPT_LOCK_HELD);
-                } else {
+                if (mandateMaxAmountCents != null) {
+                    // Snapshot read activity before epoch lock only after mandate lock has validated authorization.
+                    if (beforeWriteCheck != null) {
+                        beforeWriteCheck.accept(Map.of());
+                    }
+                    if (!verifyEpochShared(activity, epoch)) {
+                        throw new Problem(503, "RESERVATION_EPOCH_CHANGED");
+                    }
                     a = activityRead(activity);
+                    int priceCents = ((Number) a.get("price_cents")).intValue();
+                    if (priceCents > mandateMaxAmountCents) {
+                        throw new Problem(409, "OVER_BUDGET");
+                    }
+                } else {
+                    if (epoch != null && !verifyEpochShared(activity, epoch)) {
+                        throw new Problem(503, "RESERVATION_EPOCH_CHANGED");
+                    }
+                    if (synchronous) {
+                        a = activity(activity, ACCEPT_LOCK_QUERY);
+                        telemetry.untilTransactionCompletion(ACCEPT_LOCK_HELD);
+                    } else {
+                        a = activityRead(activity);
+                    }
                 }
                 Request replay = existing(user, key, activity);
                 if (replay != null) {
+                    if (afterAcceptInTx != null) {
+                        afterAcceptInTx.accept(replay);
+                    }
                     return replay;
                 }
                 Instant now = now();
@@ -253,11 +356,19 @@ public class Trading {
                     throw new Problem(409, "ACTIVITY_CLOSED");
                 }
                 String id = uuid();
-                write(
-                    SQL_REQUEST_INSERT,
-                    "INSERT INTO ux_request(id,user_id,request_key,activity_id,payload_hash,state,created_at,deadline) VALUES(?,?,?,?,?,'ACCEPTED',?,?)",
-                    id, user, key, activity, payloadHash, Timestamp.from(now), a.get("process_until")
-                );
+                if (mandateMaxAmountCents != null) {
+                    write(
+                        SQL_REQUEST_INSERT,
+                        "INSERT INTO ux_request(id,user_id,request_key,activity_id,payload_hash,state,created_at,deadline,mandate_max_amount_cents) VALUES(?,?,?,?,?,'ACCEPTED',?,?,?)",
+                        id, user, key, activity, payloadHash, Timestamp.from(now), a.get("process_until"), mandateMaxAmountCents
+                    );
+                } else {
+                    write(
+                        SQL_REQUEST_INSERT,
+                        "INSERT INTO ux_request(id,user_id,request_key,activity_id,payload_hash,state,created_at,deadline) VALUES(?,?,?,?,?,'ACCEPTED',?,?)",
+                        id, user, key, activity, payloadHash, Timestamp.from(now), a.get("process_until")
+                    );
+                }
                 if (synchronous) {
                     var completed = processLocked(id, activity, a);
                     return compactTransactions ? completed : result(user, id);
@@ -267,9 +378,13 @@ public class Trading {
                     "INSERT INTO ux_outbox(id,request_id,activity_id,next_at,created_at) VALUES(?,?,?,?,?)",
                     uuid(), id, activity, Timestamp.from(now), Timestamp.from(now)
                 );
-                return compactTransactions
+                Request accepted = compactTransactions
                     ? new Request(id, user, activity, payloadHash, "ACCEPTED", null, instant(a, "process_until"))
                     : result(user, id);
+                if (afterAcceptInTx != null) {
+                    afterAcceptInTx.accept(accepted);
+                }
+                return accepted;
             });
         } catch (DuplicateKeyException collision) {
             Request replay = readWinnerAfterCollision(user, key, activity, true);
@@ -347,17 +462,27 @@ public class Trading {
     }
 
     private Request processLocked(String id, long activity, Map<String, Object> a) {
-        var rows = requests("WHERE id=? AND activity_id=? FOR UPDATE", id, activity);
+        var rows = requestRows("WHERE id=? AND activity_id=? FOR UPDATE", id, activity);
         if (rows.isEmpty()) {
             throw new Problem(400, "EVENT_MISMATCH");
         }
-        Request r = rows.get(0);
+        RequestRow row = rows.get(0);
+        Request r = row.request();
         if (!r.state().equals("ACCEPTED")) {
             return r;
         }
         Instant now = now();
         if (!now.isBefore(r.deadline())) {
             return finish(r, "EXPIRED", "PROCESS_DEADLINE", now);
+        }
+        // Zero extra SQL for ordinary orders: reuse request_key and budget snapshot from the row already locked.
+        boolean reservedPrefix = isReservedMandateRequestKey(row.requestKey());
+        Integer mandateMax = row.mandateMaxAmountCents();
+        if (reservedPrefix != (mandateMax != null)) {
+            return finish(r, "REJECTED", "MANDATE_SNAPSHOT_MISMATCH", now);
+        }
+        if (mandateMax != null && ((Number) a.get("price_cents")).intValue() > mandateMax) {
+            return finish(r, "REJECTED", "OVER_BUDGET", now);
         }
         if (read(
             SQL_DUPLICATE_CHECK,
@@ -425,6 +550,13 @@ public class Trading {
     }
 
     public Map<String, Object> transition(long user, String request, String action) {
+        return transition(user, request, action, false);
+    }
+
+    Map<String, Object> transitionExternal(long user, String request, String action) {
+        if (isReservedMandateRequestKey(requestKeyOf(user, request))) {
+            throw new Problem(403, "MANDATE_MANAGED_ORDER");
+        }
         return transition(user, request, action, false);
     }
 
