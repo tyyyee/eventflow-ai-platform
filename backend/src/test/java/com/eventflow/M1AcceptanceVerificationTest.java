@@ -392,7 +392,7 @@ class M1AcceptanceVerificationTest {
             expireDueExec(run.db, b2Win.executionId());
             run.mandates.sweepExpiriesAndRecover();
             String b2Pay = run.db.queryForObject("SELECT payment_id FROM ux_auth_execution WHERE execution_id=?", String.class, b2Win.executionId());
-            run.payments.receivedFromMandateLedger(920100, b2Pay, b2Win.channelId(), 18000);
+            run.payments.receivedFromMandateLedger(920100, b2Pay, b2Win.channelId(), 18000, b2Req, b2Act);
             assertEquals("CONSUMED", run.mandates.get(920100, b2Draft.id()).state());
             assertEquals(1, run.db.queryForObject("SELECT COUNT(*) FROM ux_auth_execution WHERE authorization_id=?", Integer.class, b2Draft.id()));
             assertEquals(1, run.db.queryForObject("SELECT COUNT(*) FROM ux_sandbox_charge WHERE outcome='CHARGED' AND execution_id=?", Integer.class, b2Win.executionId()));

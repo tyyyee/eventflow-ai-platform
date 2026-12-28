@@ -127,3 +127,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File backend/scripts/verify-m1.ps
 6. **核心设计取舍（供 Codex 评审重点核查）**：
    - 扣款决定点事务内同步落账 `ux_sandbox_charge`（持有 `ux_trade_authorization` 锁），确保单库模拟环境下撤销与扣款严格可线性化、无竞态空窗；`notifyCommitted` 在事务提交后触发以复现丢响应。
    - `REVIEW` 状态的运维人工复核恢复入口未在本期暴露外部 HTTP 接口，仅保留数据库审计字段与占位保护（避免误操作绕过核查）。
+
+---
+
+## 5. 首轮评审返修记录（M1-R1、M1-R2）
+
+依据 Codex 首轮独立评审报告 [m1-review.md](m1-review.md)（基线 `364b09b`），采用先补失败回归（RED）、再做最小修复、最后复测（GREEN）的流程关闭全部 2 项高优先级问题；未改动 `V1–V23` 迁移、未扩大单库范围、未启动 M2。
+
+### 5.1 修复前后对照（RED → GREEN）
+
+| 编号 | 问题描述与新增回归用例 | 修复位置 | 修复前实测（RED） | 修复后实测（GREEN） |
+| --- | --- | --- | --- | --- |
+| **M1-R1** | 扣款决定点在等 `ux_activity`/`ux_payment` 行锁前读取 `now()`，锁等待期间授权/订单/租约失效仍继续扣款（`TradeMandatesTest.m1R1ExpiryOrLeaseTimeoutDuringLockWaitBlocksCharge`） | [TradeMandates.java](../../../backend/src/main/java/com/eventflow/TradeMandates.java)（获取 `ux_activity` 与 `ux_payment` 行锁后再重读 `afterLocks = now()`，复核 `lease_until`、`auth.expires_at`、`order.confirm_until`）；[MandateLedger.java](../../../backend/src/main/java/com/eventflow/MandateLedger.java)（首次扣款改为 5 表联查条件 `INSERT ... SELECT`，以数据库 `CURRENT_TIMESTAMP(3)` 兜底有效期与绑定；已扣款重放仍按原流水收敛） | 另连锁住 `ux_payment` 行等待超过 `expires_at` 后仍写入 1 笔 `CHARGED`（`M1-R1(a): expected: <0> but was: <1>`） | 分别锁 `ux_payment`/`ux_activity` 使授权、订单或租约在等待中过期均写入 **0 笔扣款**（旧租约持有者直接退出，保持 `PAYING`）；期限内短暂等锁正常成交（`CONSUMED`）；已扣款丢响应后授权过期仍按原账本收敛至 `CONSUMED` |
+| **M1-R2** | 恢复入口与扣款/回执事务未核对 `payment.request_id == exec.request_id` 及 `request` 绑定，错绑同用户同金额手动支付单时错误确认手动单（`TradeMandatesTest.m1R2MismatchedPaymentBindingBlocksChargeAndRecoveryWithoutTouchingManualOrder`） | [TradeMandates.java](../../../backend/src/main/java/com/eventflow/TradeMandates.java)（`stepPayingOrUnknown` 恢复入口、扣款决定点事务与 `reconcileCharged` 全面核对 `ux_request`/`ux_order`/`ux_payment`/`exec` 的用户、场次、`request_id`、`request_key`、`order_id`、`amount_cents`，冲突即转 `REVIEW`）；[Payments.java](../../../backend/src/main/java/com/eventflow/Payments.java)（`receivedFromMandateLedger` 强制传入 `expectedRequestId` 与 `expectedActivityId`，在事务内锁后、确认订单与写回执前强校验，不符抛 `409 PAYMENT_REQUEST_MISMATCH` / `PAYMENT_ACTIVITY_MISMATCH`） | 空账本错绑手动支付单时直接写入 1 笔 `CHARGED` 并确认场次 2 手动单（`M1-R2(A): expected: <0> but was: <1>`） | 空账本错绑：`0` 扣款、`0` 回执、手动单保持 `PENDING_CONFIRM`/`OPEN`、授权转 `REVIEW`；已有 `CHARGED` 错绑恢复：保留原账本不重扣、`0` 新回执、手动单保持 `PENDING_CONFIRM`/`OPEN`、转 `REVIEW`；直调回执接口亦被 `409` 拦下；正确绑定丢响应对照正常恢复 `CONSUMED` |
+
+### 5.2 本轮复测结果
+
+- **修复前 RED 复现**：`TradeMandatesTest#m1R1...+m1R2...` → **2 / 2 Failures**（精确复现两项问题）。
+- **H2 单元与回归（14 个测试类）**：**123 / 123 通过**（原有 121 + 新增 2 项，0 失败、0 错误、0 跳过，耗时 `30.219s`），其中 `TradeMandatesTest` **13 / 13**。
+- **实机 MySQL 8.0.31 + Redis 3.2.100 复验（`verify-m1.ps1`，`runId=19564f35`）**：`M1AcceptanceVerificationTest` **1 / 1 通过**（47.47s），验证新增 5 表条件 `INSERT ... SELECT` 与 6 参数回执绑定在真实 MySQL 8.0.31 下完全生效：
+  - `V23_CHECKSUM=-914070039`
+  - `B8_METRICS v22_sql=11 v23_sql=11 v22_tps=263.23 v23_tps=269.13 v22_p95_ms=76.94 v23_p95_ms=71.56 v22_lock_query_ms=6230.70 v23_lock_query_ms=6190.07 v22_lock_hold_ms=615.30 v23_lock_hold_ms=582.49`
+  - `B4_DONE revoke_first=100 charge_first=100`、`B5_DONE boundaries=8`、`B6_DONE unknown_exhausted=REVIEW mismatch=REVIEW`
+  - `B7_METRICS mandates=1000 released=100 consumed=100 active=900 waiting=900 expired=0 rounds=6 promoted=100 elapsed_ms=4222.31`、`B7_MIXED_DONE over_budget_skipped=1 ordinary_promoted=1 mandate_promoted=1`
+- **本轮未重跑项（如实记录）**：本次仅修改 `MandateLedger.java`、`Payments.java`、`TradeMandates.java` 与测试文件，未重跑 `MiddlewareTest` / `ReliabilityIntegrationTest`（RocketMQ）及 `-Psharding test-compile`（均已于基线 `364b09b` 全绿通过，本次未改动相关代码）。

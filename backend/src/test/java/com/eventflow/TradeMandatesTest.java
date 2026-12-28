@@ -46,6 +46,7 @@ class TradeMandatesTest {
     private static final String TEST_AUTH_SECRET = "test-only-0123456789-0123456789-0123456789";
 
     JdbcTemplate db;
+    DataSource rawDataSource;
     Transactions tx;
     Trading trading;
     Payments payments;
@@ -273,6 +274,7 @@ class TradeMandatesTest {
             throw new IllegalStateException(e);
         }
         capturedSql.clear();
+        rawDataSource = rawDs;
         DataSource ds = spyDataSource(rawDs, capturedSql);
         db = new JdbcTemplate(ds);
         tx = new Transactions(new DataSourceTransactionManager(ds));
@@ -546,7 +548,7 @@ class TradeMandatesTest {
         recoverExec(win.executionId());
         // Replay receipt & recovery sweep.
         String payId = db.queryForObject("SELECT payment_id FROM ux_auth_execution WHERE execution_id=?", String.class, win.executionId());
-        payments.receivedFromMandateLedger(1, payId, win.channelId(), 18000);
+        payments.receivedFromMandateLedger(1, payId, win.channelId(), 18000, reqId, 1L);
         mandates.sweepExpiriesAndRecover();
 
         var view = mandates.get(1, draft.id());
@@ -931,5 +933,233 @@ class TradeMandatesTest {
         assertTrue(capturedSql.stream().noneMatch(s -> s.toLowerCase().contains("ux_sandbox_charge")),
             "Normal order consumer must never query ux_sandbox_charge: " + capturedSql);
         assertEquals(Set.of("CONFIRMED", "PENDING_CONFIRM").contains(trading.order(10, req.id()).get("state")), true);
+    }
+
+    private record PayingSetup(String mandateId, String execId, String reqId, String payId, String channelId) {}
+
+    private PayingSetup preparePayingMandate(long activityId, long userId, String keyPrefix, int priceCents, int maxBudget) {
+        seedBase(activityId, 0, priceCents, 10);
+        var m = mandates.createDraft(userId, keyPrefix, activityId, maxBudget, Instant.now().plusSeconds(600));
+        m = mandates.confirm(userId, m.id(), m.version());
+        releaseTickets(activityId, 1);
+        var c = mandates.claim(m.id(), "w-" + keyPrefix);
+        assertNotNull(c);
+        mandates.drive(c.executionId(), c.leaseOwner(), c.fence());
+        String reqId = db.queryForObject("SELECT request_id FROM ux_auth_execution WHERE execution_id=?", String.class, c.executionId());
+        consumePendingOutbox(reqId);
+        reservations.drainActions();
+        String payId = payments.createForMandate(userId, reqId).get("id").toString();
+        String orderId = db.queryForObject("SELECT id FROM ux_order WHERE request_id=?", String.class, reqId);
+        db.update(
+            "UPDATE ux_auth_execution SET order_id=?,payment_id=?,amount_cents=?,state='PAYING',lease_owner=NULL,lease_until=NULL,next_retry_at=? WHERE execution_id=?",
+            orderId, payId, priceCents, pastSeconds(1), c.executionId()
+        );
+        return new PayingSetup(m.id(), c.executionId(), reqId, payId, c.channelId());
+    }
+
+    private void runWithRowLockWait(
+        String lockSql,
+        Object lockArg,
+        PayingSetup setup,
+        String owner,
+        Runnable mutateExpiryBeforeDrive,
+        long holdMs
+    ) throws Exception {
+        CountDownLatch enteredDecision = new CountDownLatch(1);
+        mandates.setFaultInjector(new TradeMandates.FaultInjector() {
+            @Override
+            public void beforeChargeDecision(String executionId) {
+                enteredDecision.countDown();
+            }
+        });
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try (Connection blocker = rawDataSource.getConnection()) {
+            blocker.setAutoCommit(false);
+            try (PreparedStatement ps = blocker.prepareStatement(lockSql)) {
+                ps.setObject(1, lockArg);
+                try (var rs = ps.executeQuery()) {
+                    assertTrue(rs.next(), "blocker must lock target row");
+                }
+            }
+            mutateExpiryBeforeDrive.run();
+            long fence = acquireLiveLease(setup.mandateId(), setup.execId(), owner);
+            Future<?> worker = pool.submit(() -> mandates.drive(setup.execId(), owner, fence));
+            assertTrue(enteredDecision.await(5, TimeUnit.SECONDS), "worker must enter charge decision");
+            // Confirm worker is genuinely waiting on the row lock past the expiry deadline.
+            Thread.sleep(holdMs);
+            blocker.rollback();
+            worker.get(10, TimeUnit.SECONDS);
+        } finally {
+            mandates.setFaultInjector(null);
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void m1R1ExpiryOrLeaseTimeoutDuringLockWaitBlocksCharge() throws Exception {
+        // (a) Lock ux_payment; authorization expires during lock wait (exact Codex repro) -> 0 charges.
+        var s1 = preparePayingMandate(4101, 1, "r1_pay_auth_01", 18000, 20000);
+        runWithRowLockWait(
+            "SELECT id FROM ux_payment WHERE id=? FOR UPDATE",
+            s1.payId(), s1, "w-r1-a",
+            () -> db.update("UPDATE ux_trade_authorization SET expires_at=? WHERE id=?",
+                Timestamp.from(trading.now().plusMillis(350)), s1.mandateId()),
+            650
+        );
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM ux_sandbox_charge WHERE channel_id=?", Integer.class, s1.channelId()),
+            "M1-R1(a): expired auth during payment lock wait must not charge");
+        assertNotEquals("CONSUMED", mandates.get(1, s1.mandateId()).state());
+
+        // (b) Lock ux_activity; authorization expires during lock wait -> 0 charges.
+        var s2 = preparePayingMandate(4102, 1, "r1_act_auth_02", 18000, 20000);
+        runWithRowLockWait(
+            "SELECT id FROM ux_activity WHERE id=? FOR UPDATE",
+            4102L, s2, "w-r1-b",
+            () -> db.update("UPDATE ux_trade_authorization SET expires_at=? WHERE id=?",
+                Timestamp.from(trading.now().plusMillis(350)), s2.mandateId()),
+            650
+        );
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM ux_sandbox_charge WHERE channel_id=?", Integer.class, s2.channelId()),
+            "M1-R1(b): expired auth during activity lock wait must not charge");
+
+        // (c) Lock ux_activity; order confirm_until expires during lock wait -> 0 charges.
+        var s3 = preparePayingMandate(4103, 1, "r1_act_ord_03", 18000, 20000);
+        runWithRowLockWait(
+            "SELECT id FROM ux_activity WHERE id=? FOR UPDATE",
+            4103L, s3, "w-r1-c",
+            () -> db.update("UPDATE ux_order SET confirm_until=? WHERE request_id=?",
+                Timestamp.from(trading.now().plusMillis(350)), s3.reqId()),
+            650
+        );
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM ux_sandbox_charge WHERE channel_id=?", Integer.class, s3.channelId()),
+            "M1-R1(c): expired order during activity lock wait must not charge");
+
+        // (d) Lock ux_payment; execution lease expires during lock wait -> old owner exits, 0 charges.
+        var s4 = preparePayingMandate(4104, 1, "r1_pay_lse_04", 18000, 20000);
+        CountDownLatch entered4 = new CountDownLatch(1);
+        mandates.setFaultInjector(new TradeMandates.FaultInjector() {
+            @Override
+            public void beforeChargeDecision(String executionId) {
+                entered4.countDown();
+            }
+        });
+        ExecutorService p4 = Executors.newSingleThreadExecutor();
+        try (Connection blocker = rawDataSource.getConnection()) {
+            blocker.setAutoCommit(false);
+            try (PreparedStatement ps = blocker.prepareStatement("SELECT id FROM ux_payment WHERE id=? FOR UPDATE")) {
+                ps.setString(1, s4.payId());
+                try (var rs = ps.executeQuery()) { assertTrue(rs.next()); }
+            }
+            long fence4 = acquireLiveLease(s4.mandateId(), s4.execId(), "w-r1-d");
+            db.update("UPDATE ux_auth_execution SET lease_until=? WHERE execution_id=?",
+                Timestamp.from(trading.now().plusMillis(350)), s4.execId());
+            Future<?> w4 = p4.submit(() -> mandates.drive(s4.execId(), "w-r1-d", fence4));
+            assertTrue(entered4.await(5, TimeUnit.SECONDS));
+            Thread.sleep(650);
+            blocker.rollback();
+            w4.get(10, TimeUnit.SECONDS);
+        } finally {
+            mandates.setFaultInjector(null);
+            p4.shutdownNow();
+        }
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM ux_sandbox_charge WHERE channel_id=?", Integer.class, s4.channelId()),
+            "M1-R1(d): stale lease after payment lock wait must not charge");
+        assertEquals("PAYING", db.queryForObject("SELECT state FROM ux_auth_execution WHERE execution_id=?", String.class, s4.execId()));
+
+        // (e) Control: brief lock wait well within deadlines -> succeeds cleanly.
+        var s5 = preparePayingMandate(4105, 1, "r1_ctrl_ok_05", 18000, 20000);
+        runWithRowLockWait(
+            "SELECT id FROM ux_payment WHERE id=? FOR UPDATE",
+            s5.payId(), s5, "w-r1-e",
+            () -> {},
+            120
+        );
+        assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM ux_sandbox_charge WHERE channel_id=? AND outcome='CHARGED'", Integer.class, s5.channelId()));
+        assertEquals("CONSUMED", mandates.get(1, s5.mandateId()).state());
+
+        // (f) Control: charge already committed, response lost, THEN auth expires -> recovery still converges to CONSUMED.
+        var s6 = preparePayingMandate(4106, 1, "r1_ctrl_rec_06", 18000, 20000);
+        ledger.setFaultInjector(new MandateLedger.FaultInjector() {
+            @Override
+            public void afterCommit(MandateLedger.ChargeRecord record) {
+                throw new MandateLedger.ChargeResponseLostException(record);
+            }
+        });
+        long fence6 = acquireLiveLease(s6.mandateId(), s6.execId(), "w-r1-f");
+        mandates.drive(s6.execId(), "w-r1-f", fence6);
+        ledger.setFaultInjector(null);
+        db.update("UPDATE ux_trade_authorization SET expires_at=? WHERE id=?", pastSeconds(5), s6.mandateId());
+        recoverExec(s6.execId());
+        assertEquals("CONSUMED", mandates.get(1, s6.mandateId()).state());
+        assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM ux_sandbox_charge WHERE channel_id=? AND outcome='CHARGED'", Integer.class, s6.channelId()));
+        assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM ux_payment_receipt WHERE channel_id=? AND outcome='APPLIED'", Integer.class, s6.channelId()));
+    }
+
+    @Test
+    void m1R2MismatchedPaymentBindingBlocksChargeAndRecoveryWithoutTouchingManualOrder() {
+        // Case A: empty charge ledger + execution.payment_id corrupted to point to same-user same-amount manual order on activity 4202.
+        var sA = preparePayingMandate(4201, 1, "r2_empty_0001", 18000, 20000);
+        seedBase(4202, 5, 18000, 10);
+        var manualA = trading.accept(1, "manual_r2_a_01", 4202, true);
+        String manualPayA = payments.create(1, manualA.id()).get("id").toString();
+
+        db.update("UPDATE ux_auth_execution SET payment_id=? WHERE execution_id=?", manualPayA, sA.execId());
+        recoverExec(sA.execId());
+
+        assertEquals("REVIEW", mandates.get(1, sA.mandateId()).state());
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM ux_sandbox_charge WHERE channel_id=?", Integer.class, sA.channelId()),
+            "M1-R2(A): must not write charge for mismatched payment");
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM ux_payment_receipt WHERE payment_id=?", Integer.class, manualPayA),
+            "M1-R2(A): must not write receipt on manual payment");
+        assertEquals("PENDING_CONFIRM", trading.order(1, manualA.id()).get("state"),
+            "M1-R2(A): unrelated manual order must stay PENDING_CONFIRM");
+        assertEquals("OPEN", payments.get(1, manualPayA).get("state"));
+        assertEquals("PENDING_CONFIRM", trading.order(1, sA.reqId()).get("state"));
+
+        // Case B: pre-existing CHARGED ledger row + corrupted payment_id pointing to manual order on activity 4204 -> REVIEW, preserve ledger, no receipt, manual order untouched.
+        var sB = preparePayingMandate(4203, 1, "r2_charged_02", 18000, 20000);
+        seedBase(4204, 5, 18000, 10);
+        var manualB = trading.accept(1, "manual_r2_b_02", 4204, true);
+        String manualPayB = payments.create(1, manualB.id()).get("id").toString();
+
+        db.update("UPDATE ux_auth_execution SET payment_id=?,state='UNKNOWN' WHERE execution_id=?", manualPayB, sB.execId());
+        db.update("INSERT INTO ux_sandbox_charge(channel_id,execution_id,payment_id,amount_cents,outcome,created_at) VALUES(?,?,?,18000,'CHARGED',CURRENT_TIMESTAMP(3))",
+            sB.channelId(), sB.execId(), manualPayB);
+        recoverExec(sB.execId());
+
+        assertEquals("REVIEW", mandates.get(1, sB.mandateId()).state());
+        assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM ux_sandbox_charge WHERE channel_id=? AND outcome='CHARGED'", Integer.class, sB.channelId()),
+            "M1-R2(B): original charge ledger row must be preserved without re-charging");
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM ux_payment_receipt WHERE payment_id=?", Integer.class, manualPayB),
+            "M1-R2(B): must not write erroneous receipt on manual payment");
+        assertEquals("PENDING_CONFIRM", trading.order(1, manualB.id()).get("state"),
+            "M1-R2(B): unrelated manual order must stay PENDING_CONFIRM");
+        assertEquals("OPEN", payments.get(1, manualPayB).get("state"));
+        assertEquals("PENDING_CONFIRM", trading.order(1, sB.reqId()).get("state"));
+
+        // Case B2: direct receipt-transaction guard rejects mismatched expectedRequestId / expectedActivityId before touching order/receipt.
+        assertEquals("PAYMENT_REQUEST_MISMATCH", assertThrows(Problem.class,
+            () -> payments.receivedFromMandateLedger(1, manualPayA, "agt_c_direct_r2_guard", 18000, sA.reqId(), 4201L)).code);
+        assertEquals("PAYMENT_ACTIVITY_MISMATCH", assertThrows(Problem.class,
+            () -> payments.receivedFromMandateLedger(1, manualPayA, "agt_c_direct_r2_act", 18000, manualA.id(), 4201L)).code);
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM ux_payment_receipt WHERE payment_id=?", Integer.class, manualPayA));
+        assertEquals("PENDING_CONFIRM", trading.order(1, manualA.id()).get("state"));
+
+        // Case C: control with correct binding + lost response recovers cleanly to CONSUMED.
+        var sC = preparePayingMandate(4205, 1, "r2_ctrl_ok_03", 18000, 20000);
+        ledger.setFaultInjector(new MandateLedger.FaultInjector() {
+            @Override
+            public void afterCommit(MandateLedger.ChargeRecord record) {
+                throw new MandateLedger.ChargeResponseLostException(record);
+            }
+        });
+        long fenceC = acquireLiveLease(sC.mandateId(), sC.execId(), "w-r2-ctrl");
+        mandates.drive(sC.execId(), "w-r2-ctrl", fenceC);
+        ledger.setFaultInjector(null);
+        recoverExec(sC.execId());
+        assertEquals("CONSUMED", mandates.get(1, sC.mandateId()).state());
+        assertEquals("CONFIRMED", trading.order(1, sC.reqId()).get("state"));
+        assertEquals("PENDING_CONFIRM", trading.order(1, manualA.id()).get("state"));
+        assertEquals("PENDING_CONFIRM", trading.order(1, manualB.id()).get("state"));
     }
 }

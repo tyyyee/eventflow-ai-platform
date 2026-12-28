@@ -78,8 +78,19 @@ public class MandateLedger {
     /**
      * Must be invoked inside the mandate charge decision transaction (holding ux_trade_authorization lock)
      * so revoke-first vs charge-first is strictly linearizable with zero gap.
+     * Enforces auth expiry, execution lease, order confirm_until, and full entity binding
+     * right inside the conditional first-charge INSERT at CURRENT_TIMESTAMP(3).
      */
-    ChargeRecord recordChargeInTx(String channelId, String executionId, String paymentId, int amountCents) {
+    Optional<ChargeRecord> recordChargeInTx(
+        String channelId,
+        String authId,
+        String executionId,
+        String requestId,
+        String paymentId,
+        String leaseOwner,
+        long fence,
+        int amountCents
+    ) {
         if (amountCents < 0) {
             throw new Problem(400, "INVALID_AMOUNT");
         }
@@ -91,19 +102,42 @@ public class MandateLedger {
                 || prior.amountCents() != amountCents) {
                 throw new Problem(409, "CHANNEL_LEDGER_MISMATCH");
             }
-            return prior;
+            return Optional.of(prior);
         }
         faultInjector.beforeInsert(channelId);
         String outcome = faultInjector.decideOutcome(channelId, executionId, paymentId, amountCents);
         if (!"CHARGED".equals(outcome) && !"DECLINED".equals(outcome)) {
             throw new Problem(500, "INVALID_CHARGE_OUTCOME");
         }
-        db.update(
-            "INSERT INTO ux_sandbox_charge(channel_id,execution_id,payment_id,amount_cents,outcome,created_at) VALUES(?,?,?,?,?,CURRENT_TIMESTAMP(3))",
-            channelId, executionId, paymentId, amountCents, outcome
+        int inserted = db.update(
+            """
+                INSERT INTO ux_sandbox_charge(channel_id,execution_id,payment_id,amount_cents,outcome,created_at)
+                SELECT ?,?,?,?,?,CURRENT_TIMESTAMP(3)
+                FROM ux_trade_authorization m
+                JOIN ux_auth_execution e ON e.authorization_id=m.id
+                JOIN ux_request r ON r.id=e.request_id
+                JOIN ux_order o ON o.request_id=e.request_id
+                JOIN ux_payment p ON p.id=e.payment_id AND p.request_id=e.request_id
+                WHERE m.id=? AND e.execution_id=? AND e.request_id=? AND p.id=?
+                  AND m.state='EXECUTING' AND m.active_execution_id=e.execution_id
+                  AND m.used_count=0 AND m.cancel_requested_at IS NULL
+                  AND m.expires_at>CURRENT_TIMESTAMP(3)
+                  AND e.state='PAYING' AND e.lease_owner=? AND e.fence=?
+                  AND e.lease_until>CURRENT_TIMESTAMP(3)
+                  AND r.user_id=m.user_id AND r.activity_id=m.activity_id AND r.request_key=e.request_key
+                  AND o.state='PENDING_CONFIRM' AND o.confirm_until>CURRENT_TIMESTAMP(3)
+                  AND o.user_id=m.user_id AND o.activity_id=m.activity_id
+                  AND o.price_cents=? AND o.price_cents<=m.max_amount_cents
+                  AND p.state='OPEN' AND p.user_id=m.user_id AND p.amount_cents=o.price_cents
+                """,
+            channelId, executionId, paymentId, amountCents, outcome,
+            authId, executionId, requestId, paymentId, leaseOwner, fence, amountCents
         );
+        if (inserted == 0) {
+            return Optional.empty();
+        }
         faultInjector.afterInsertBeforeCommit(channelId);
-        return map(db.queryForMap("SELECT * FROM ux_sandbox_charge WHERE channel_id=?", channelId));
+        return Optional.of(map(db.queryForMap("SELECT * FROM ux_sandbox_charge WHERE channel_id=?", channelId)));
     }
 
     void notifyCommitted(ChargeRecord record) {

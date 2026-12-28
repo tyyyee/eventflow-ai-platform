@@ -1273,6 +1273,22 @@ public class TradeMandates {
 
     private boolean stepPayingOrUnknown(Owned s, boolean isUnknown) {
         String reqId = (String) s.exec().get("request_id");
+        if (reqId == null) {
+            markReview(s, "PAYING_MISSING_REQUEST");
+            return false;
+        }
+        var reqRows = db.queryForList("SELECT id,user_id,activity_id,request_key FROM ux_request WHERE id=?", reqId);
+        if (reqRows.isEmpty()) {
+            markReview(s, "PAYING_MISSING_REQUEST");
+            return false;
+        }
+        var reqRow = reqRows.get(0);
+        if (!Objects.equals(reqRow.get("user_id"), s.userId())
+            || !Objects.equals(reqRow.get("activity_id"), s.activityId())
+            || !Objects.equals(reqRow.get("request_key"), s.requestKey())) {
+            markReview(s, "REQUEST_BINDING_MISMATCH");
+            return false;
+        }
         String paymentId = (String) s.exec().get("payment_id");
         if (paymentId == null) {
             var pRows = db.queryForList("SELECT id FROM ux_payment WHERE request_id=?", reqId);
@@ -1292,11 +1308,16 @@ public class TradeMandates {
         var payment = pRows.get(0);
         int orderPrice = ((Number) order.get("price_cents")).intValue();
         int paymentAmt = ((Number) payment.get("amount_cents")).intValue();
-        if (!Objects.equals(order.get("user_id"), s.userId())
+        Object execOrderId = s.exec().get("order_id");
+        Object execAmt = s.exec().get("amount_cents");
+        if (!Objects.equals(payment.get("request_id"), reqId)
+            || !Objects.equals(order.get("user_id"), s.userId())
             || !Objects.equals(payment.get("user_id"), s.userId())
             || !Objects.equals(order.get("activity_id"), s.activityId())
+            || (execOrderId != null && !Objects.equals(execOrderId, order.get("id")))
+            || (execAmt != null && ((Number) execAmt).intValue() != orderPrice)
             || orderPrice != paymentAmt) {
-            markReview(s, "PAYMENT_ORDER_MISMATCH");
+            markReview(s, "PAYMENT_BINDING_MISMATCH");
             return false;
         }
 
@@ -1429,20 +1450,45 @@ public class TradeMandates {
             }
             // Lock order continues: ux_activity -> ux_payment -> ux_sandbox_charge.
             db.queryForList("SELECT id FROM ux_activity WHERE id=? FOR UPDATE", s.activityId());
-            var lockedOrder = db.queryForMap("SELECT * FROM ux_order WHERE request_id=?", reqId);
-            var lockedPayment = db.queryForMap("SELECT * FROM ux_payment WHERE id=? FOR UPDATE", pid);
+            var lockedReqRows = db.queryForList("SELECT id,user_id,activity_id,request_key FROM ux_request WHERE id=?", reqId);
+            var lockedOrderRows = db.queryForList("SELECT * FROM ux_order WHERE request_id=?", reqId);
+            var lockedPayRows = db.queryForList("SELECT * FROM ux_payment WHERE id=? FOR UPDATE", pid);
+            if (lockedReqRows.isEmpty() || lockedOrderRows.isEmpty() || lockedPayRows.isEmpty()) {
+                markReviewLocked(s, "PAYING_MISSING_EVIDENCE");
+                return new ChargeAttempt("LOST", null, "REVIEW");
+            }
+            var lockedReq = lockedReqRows.get(0);
+            var lockedOrder = lockedOrderRows.get(0);
+            var lockedPayment = lockedPayRows.get(0);
+            // Re-read DB clock AFTER acquiring all potentially blocking row locks (ux_activity, ux_payment).
+            Instant afterLocks = now();
+            if (!afterLocks.isBefore(leaseUntil)) {
+                return new ChargeAttempt("LOST", null, "FENCE_LOST");
+            }
+            if (!afterLocks.isBefore(ts(auth, "expires_at"))) {
+                return new ChargeAttempt("ABORT", null, "MANDATE_EXPIRED");
+            }
             int lOrderPrice = ((Number) lockedOrder.get("price_cents")).intValue();
             int lPayAmt = ((Number) lockedPayment.get("amount_cents")).intValue();
-            if (!Objects.equals(lockedOrder.get("user_id"), s.userId())
+            Object lExecOrderId = exec.get("order_id");
+            Object lExecAmt = exec.get("amount_cents");
+            if (!Objects.equals(lockedReq.get("user_id"), s.userId())
+                || !Objects.equals(lockedReq.get("activity_id"), s.activityId())
+                || !Objects.equals(lockedReq.get("request_key"), s.requestKey())
+                || !Objects.equals(lockedPayment.get("request_id"), reqId)
+                || !Objects.equals(lockedOrder.get("user_id"), s.userId())
+                || !Objects.equals(lockedOrder.get("activity_id"), s.activityId())
                 || !Objects.equals(lockedPayment.get("user_id"), s.userId())
+                || (lExecOrderId != null && !Objects.equals(lExecOrderId, lockedOrder.get("id")))
+                || (lExecAmt != null && ((Number) lExecAmt).intValue() != lOrderPrice)
                 || lOrderPrice != lPayAmt) {
-                markReviewLocked(s, "PAYMENT_ORDER_MISMATCH");
+                markReviewLocked(s, "PAYMENT_BINDING_MISMATCH");
                 return new ChargeAttempt("LOST", null, "REVIEW");
             }
             if (!"PENDING_CONFIRM".equals(lockedOrder.get("state").toString())) {
                 return new ChargeAttempt("ABORT", null, "ORDER_NOT_PENDING");
             }
-            if (!current.isBefore(ts(lockedOrder, "confirm_until"))) {
+            if (!afterLocks.isBefore(ts(lockedOrder, "confirm_until"))) {
                 return new ChargeAttempt("ABORT", null, "ORDER_EXPIRED");
             }
             if (!"OPEN".equals(lockedPayment.get("state").toString())) {
@@ -1452,8 +1498,23 @@ public class TradeMandates {
             if (lOrderPrice > s.maxAmountCents()) {
                 return new ChargeAttempt("ABORT", null, "OVER_BUDGET");
             }
-            MandateLedger.ChargeRecord record = ledger.recordChargeInTx(s.channelId(), s.execId(), pid, lOrderPrice);
-            return new ChargeAttempt("COMMITTED", record, null);
+            Optional<MandateLedger.ChargeRecord> recordOpt = ledger.recordChargeInTx(
+                s.channelId(), s.authId(), s.execId(), reqId, pid, s.owner(), s.fence(), lOrderPrice
+            );
+            if (recordOpt.isEmpty()) {
+                Instant atInsert = now();
+                if (!atInsert.isBefore(leaseUntil)) {
+                    return new ChargeAttempt("LOST", null, "FENCE_LOST");
+                }
+                if (!atInsert.isBefore(ts(auth, "expires_at"))) {
+                    return new ChargeAttempt("ABORT", null, "MANDATE_EXPIRED");
+                }
+                if (!atInsert.isBefore(ts(lockedOrder, "confirm_until"))) {
+                    return new ChargeAttempt("ABORT", null, "ORDER_EXPIRED");
+                }
+                return new ChargeAttempt("LOST", null, "CHARGE_GUARD_REJECTED");
+            }
+            return new ChargeAttempt("COMMITTED", recordOpt.get(), null);
         });
 
         if ("LOST".equals(attempt.action())) {
@@ -1486,9 +1547,10 @@ public class TradeMandates {
     }
 
     private boolean reconcileCharged(Owned s, String paymentId, int amountCents) {
+        String reqId = (String) s.exec().get("request_id");
         Map<String, Object> receipt;
         try {
-            receipt = payments.receivedFromMandateLedger(s.userId(), paymentId, s.channelId(), amountCents);
+            receipt = payments.receivedFromMandateLedger(s.userId(), paymentId, s.channelId(), amountCents, reqId, s.activityId());
         } catch (Problem conflict) {
             markReview(s, conflict.code);
             return false;
@@ -1496,9 +1558,14 @@ public class TradeMandates {
         faultInjector.afterReceiptCommit(s.execId(), s.channelId());
         String outcome = receipt.get("outcome").toString();
         if ("APPLIED".equals(outcome)) {
-            var order = db.queryForMap("SELECT state FROM ux_order WHERE request_id=?", s.exec().get("request_id"));
-            var payment = db.queryForMap("SELECT state FROM ux_payment WHERE id=?", paymentId);
-            if (!"CONFIRMED".equals(order.get("state").toString()) || !"PAID".equals(payment.get("state").toString())) {
+            var order = db.queryForMap("SELECT state,user_id,activity_id FROM ux_order WHERE request_id=?", reqId);
+            var payment = db.queryForMap("SELECT state,request_id,user_id FROM ux_payment WHERE id=?", paymentId);
+            if (!"CONFIRMED".equals(order.get("state").toString())
+                || !"PAID".equals(payment.get("state").toString())
+                || !Objects.equals(payment.get("request_id"), reqId)
+                || !Objects.equals(order.get("user_id"), s.userId())
+                || !Objects.equals(order.get("activity_id"), s.activityId())
+                || !Objects.equals(payment.get("user_id"), s.userId())) {
                 markReview(s, "APPLIED_STATE_MISMATCH");
                 return false;
             }

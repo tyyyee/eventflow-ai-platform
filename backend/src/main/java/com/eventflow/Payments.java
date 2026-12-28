@@ -89,14 +89,32 @@ public class Payments {
 
     // Authenticated sandbox callback: channelId is a stable provider transaction identifier.
     public Map<String, Object> received(long user, String payment, String channelId, int amount) {
-        return receivedInternal(user, payment, channelId, amount, false);
+        return receivedInternal(user, payment, channelId, amount, false, null, null);
     }
 
-    Map<String, Object> receivedFromMandateLedger(long user, String payment, String channelId, int amount) {
-        return receivedInternal(user, payment, channelId, amount, true);
+    Map<String, Object> receivedFromMandateLedger(
+        long user,
+        String payment,
+        String channelId,
+        int amount,
+        String expectedRequestId,
+        long expectedActivityId
+    ) {
+        if (expectedRequestId == null || expectedRequestId.isBlank() || expectedActivityId <= 0) {
+            throw new Problem(400, "INVALID_MANDATE_RECEIPT_BINDING");
+        }
+        return receivedInternal(user, payment, channelId, amount, true, expectedRequestId, expectedActivityId);
     }
 
-    private Map<String, Object> receivedInternal(long user, String payment, String channelId, int amount, boolean internalMandate) {
+    private Map<String, Object> receivedInternal(
+        long user,
+        String payment,
+        String channelId,
+        int amount,
+        boolean internalMandate,
+        String expectedRequestId,
+        Long expectedActivityId
+    ) {
         if (coreModeGate != null) {
             coreModeGate.legacy();
         }
@@ -107,15 +125,37 @@ public class Payments {
             throw new Problem(400, "RESERVED_PREFIX");
         }
         var initial = get(user, payment);
-        if (!internalMandate && Trading.isReservedMandateRequestKey(trading.requestKeyOf(user, (String) initial.get("request_id")))) {
+        String initialRequestId = (String) initial.get("request_id");
+        if (expectedRequestId != null && !Objects.equals(initialRequestId, expectedRequestId)) {
+            throw new Problem(409, "PAYMENT_REQUEST_MISMATCH");
+        }
+        if (!internalMandate && Trading.isReservedMandateRequestKey(trading.requestKeyOf(user, initialRequestId))) {
             throw new Problem(403, "MANDATE_MANAGED_PAYMENT");
         }
         return tx.run(() -> {
-            lock((String) initial.get("request_id"), user);
+            var req = trading.result(user, initialRequestId);
+            if (expectedRequestId != null && !Objects.equals(req.id(), expectedRequestId)) {
+                throw new Problem(409, "PAYMENT_REQUEST_MISMATCH");
+            }
+            if (expectedActivityId != null && req.activityId() != expectedActivityId) {
+                throw new Problem(409, "PAYMENT_ACTIVITY_MISMATCH");
+            }
+            db.queryForList("SELECT id FROM ux_activity WHERE id=? FOR UPDATE", req.activityId());
             db.queryForList("SELECT id FROM ux_payment WHERE id=? FOR UPDATE", payment);
             var p = get(user, payment);
+            String paymentRequestId = (String) p.get("request_id");
+            if (expectedRequestId != null && !Objects.equals(paymentRequestId, expectedRequestId)) {
+                throw new Problem(409, "PAYMENT_REQUEST_MISMATCH");
+            }
             if (amount != ((Number) p.get("amount_cents")).intValue()) {
                 throw new Problem(400, "PAYMENT_AMOUNT_MISMATCH");
+            }
+            var before = trading.order(user, paymentRequestId);
+            if (expectedActivityId != null && !Objects.equals(before.get("activity_id"), expectedActivityId)) {
+                throw new Problem(409, "PAYMENT_ACTIVITY_MISMATCH");
+            }
+            if (!Objects.equals(before.get("user_id"), user)) {
+                throw new Problem(409, "PAYMENT_OWNER_MISMATCH");
             }
             var receipts = db.queryForList("SELECT * FROM ux_payment_receipt WHERE channel_id=?", channelId);
             if (!receipts.isEmpty()) {
@@ -124,13 +164,12 @@ public class Payments {
                 }
                 return receipts.get(0);
             }
-            var before = trading.order(user, (String) p.get("request_id"));
             int orderPrice = ((Number) before.get("price_cents")).intValue();
             if (amount != orderPrice || ((Number) p.get("amount_cents")).intValue() != orderPrice) {
                 throw new Problem(409, "PAYMENT_AMOUNT_MISMATCH");
             }
             boolean open = "OPEN".equals(p.get("state")) && "PENDING_CONFIRM".equals(before.get("state"));
-            var after = open ? trading.paymentConfirm(user, (String) p.get("request_id")) : before;
+            var after = open ? trading.paymentConfirm(user, paymentRequestId) : before;
             boolean accepted = open && "CONFIRMED".equals(after.get("state"));
             String outcome = accepted ? "APPLIED" : "REFUND_PENDING";
             db.update(
