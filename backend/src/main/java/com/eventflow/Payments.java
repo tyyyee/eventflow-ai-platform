@@ -2,6 +2,7 @@ package com.eventflow;
 
 import java.sql.Timestamp;
 import java.util.Map;
+import java.util.Objects;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -99,6 +100,10 @@ public class Payments {
                 return receipts.get(0);
             }
             var before = trading.order(user, (String) p.get("request_id"));
+            int orderPrice = ((Number) before.get("price_cents")).intValue();
+            if (amount != orderPrice || ((Number) p.get("amount_cents")).intValue() != orderPrice) {
+                throw new Problem(409, "PAYMENT_AMOUNT_MISMATCH");
+            }
             boolean open = "OPEN".equals(p.get("state")) && "PENDING_CONFIRM".equals(before.get("state"));
             var after = open ? trading.paymentConfirm(user, (String) p.get("request_id")) : before;
             boolean accepted = open && "CONFIRMED".equals(after.get("state"));
@@ -123,17 +128,74 @@ public class Payments {
     }
 
     // Separate transactions model provider success followed by a possible local crash.
+    private void verifyRefundBinding(String channel, String expectedPaymentId, int amount) {
+        var receipt = db.queryForMap("SELECT * FROM ux_payment_receipt WHERE channel_id=?", channel);
+        String paymentId = receipt.get("payment_id").toString();
+        String outcome = receipt.get("outcome").toString();
+        if (expectedPaymentId != null && !Objects.equals(paymentId, expectedPaymentId)) {
+            throw new Problem(409, "REFUND_PAYMENT_MISMATCH");
+        }
+        if (!Objects.equals(receipt.get("amount_cents"), amount)) {
+            throw new Problem(409, "REFUND_AMOUNT_MISMATCH");
+        }
+        var payment = db.queryForMap("SELECT user_id,amount_cents,request_id FROM ux_payment WHERE id=?", paymentId);
+        String requestId = payment.get("request_id").toString();
+        var order = db.queryForMap("SELECT user_id,price_cents FROM ux_order WHERE request_id=?", requestId);
+        var request = db.queryForMap("SELECT user_id FROM ux_request WHERE id=?", requestId);
+        if (!Objects.equals(payment.get("user_id"), order.get("user_id"))
+            || !Objects.equals(request.get("user_id"), order.get("user_id"))) {
+            throw new Problem(409, "REFUND_OWNER_MISMATCH");
+        }
+        if (!Objects.equals(payment.get("amount_cents"), amount) || !Objects.equals(order.get("price_cents"), amount)) {
+            throw new Problem(409, "REFUND_AMOUNT_MISMATCH");
+        }
+        var existing = db.queryForList("SELECT amount_cents FROM ux_sandbox_refund WHERE channel_id=?", channel);
+        if (existing.isEmpty()) {
+            if (!"REFUND_PENDING".equals(outcome)) {
+                throw new Problem(409, "REFUND_NOT_ELIGIBLE");
+            }
+        } else if (existing.size() != 1 || !Objects.equals(existing.get(0).get("amount_cents"), amount)) {
+            throw new Problem(409, "REFUND_AMOUNT_MISMATCH");
+        } else if (!"REFUND_PENDING".equals(outcome) && !"REFUNDED".equals(outcome)) {
+            throw new Problem(409, "REFUND_NOT_ELIGIBLE");
+        }
+    }
+
     void providerRefund(String channel, int amount) {
         tx.run(() -> {
             var receipt = db.queryForMap("SELECT * FROM ux_payment_receipt WHERE channel_id=? FOR UPDATE", channel);
-            if (!receipt.get("amount_cents").equals(amount)) {
+            String paymentId = receipt.get("payment_id").toString();
+            String outcome = receipt.get("outcome").toString();
+            if (!Objects.equals(receipt.get("amount_cents"), amount)) {
                 throw new Problem(409, "REFUND_AMOUNT_MISMATCH");
             }
-            if (db.queryForObject("SELECT COUNT(*) FROM ux_sandbox_refund WHERE channel_id=?", Integer.class, channel) == 0) {
+            var payment = db.queryForMap("SELECT user_id,amount_cents,request_id FROM ux_payment WHERE id=?", paymentId);
+            String requestId = payment.get("request_id").toString();
+            var order = db.queryForMap("SELECT user_id,price_cents FROM ux_order WHERE request_id=?", requestId);
+            var request = db.queryForMap("SELECT user_id FROM ux_request WHERE id=?", requestId);
+            if (!Objects.equals(payment.get("user_id"), order.get("user_id"))
+                || !Objects.equals(request.get("user_id"), order.get("user_id"))) {
+                throw new Problem(409, "REFUND_OWNER_MISMATCH");
+            }
+            if (!Objects.equals(payment.get("amount_cents"), amount) || !Objects.equals(order.get("price_cents"), amount)) {
+                throw new Problem(409, "REFUND_AMOUNT_MISMATCH");
+            }
+            var existing = db.queryForList("SELECT amount_cents FROM ux_sandbox_refund WHERE channel_id=?", channel);
+            if (existing.isEmpty()) {
+                if (!"REFUND_PENDING".equals(outcome)) {
+                    throw new Problem(409, "REFUND_NOT_ELIGIBLE");
+                }
                 db.update(
                     "INSERT INTO ux_sandbox_refund(channel_id,amount_cents,created_at) VALUES(?,?,CURRENT_TIMESTAMP(3))",
                     channel, amount
                 );
+            } else {
+                if (existing.size() != 1 || !Objects.equals(existing.get(0).get("amount_cents"), amount)) {
+                    throw new Problem(409, "REFUND_AMOUNT_MISMATCH");
+                }
+                if (!"REFUND_PENDING".equals(outcome) && !"REFUNDED".equals(outcome)) {
+                    throw new Problem(409, "REFUND_NOT_ELIGIBLE");
+                }
             }
             return null;
         });
@@ -145,20 +207,36 @@ public class Payments {
         );
         for (var row : rows) {
             String channel = (String) row.get("channel_id");
+            String paymentId = (String) row.get("payment_id");
+            int amount = ((Number) row.get("amount_cents")).intValue();
             try {
-                providerRefund(channel, ((Number) row.get("amount_cents")).intValue());
+                verifyRefundBinding(channel, paymentId, amount);
+                providerRefund(channel, amount);
                 tx.run(() -> {
-                    db.queryForList("SELECT id FROM ux_payment WHERE id=? FOR UPDATE", row.get("payment_id"));
-                    db.update("UPDATE ux_refund SET done_at=CURRENT_TIMESTAMP(3) WHERE channel_id=? AND done_at IS NULL", channel);
-                    db.update("UPDATE ux_payment_receipt SET outcome='REFUNDED' WHERE channel_id=?", channel);
+                    db.queryForList("SELECT id FROM ux_payment WHERE id=? FOR UPDATE", paymentId);
+                    int updated = db.update(
+                        "UPDATE ux_refund SET done_at=CURRENT_TIMESTAMP(3) WHERE channel_id=? AND payment_id=? AND amount_cents=? AND done_at IS NULL",
+                        channel, paymentId, amount
+                    );
+                    if (updated != 1) {
+                        throw new Problem(409, "REFUND_TASK_CONFLICT");
+                    }
+                    int receiptUpdated = db.update(
+                        "UPDATE ux_payment_receipt SET outcome='REFUNDED' "
+                            + "WHERE channel_id=? AND payment_id=? AND amount_cents=? AND outcome IN ('REFUND_PENDING','REFUNDED')",
+                        channel, paymentId, amount
+                    );
+                    if (receiptUpdated != 1) {
+                        throw new Problem(409, "REFUND_RECEIPT_CONFLICT");
+                    }
                     if (db.queryForObject(
                         "SELECT COUNT(*) FROM ux_refund WHERE payment_id=? AND done_at IS NULL",
                         Integer.class,
-                        row.get("payment_id")
+                        paymentId
                     ) == 0) {
                         db.update(
                             "UPDATE ux_payment SET state='REFUNDED' WHERE id=? AND state='REFUND_PENDING'",
-                            row.get("payment_id")
+                            paymentId
                         );
                     }
                     return null;

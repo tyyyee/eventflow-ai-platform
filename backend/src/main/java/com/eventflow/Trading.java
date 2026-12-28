@@ -457,6 +457,20 @@ public class Trading {
                 return o;
             }
             String next = expired ? "EXPIRED" : action.equals("confirm") ? "CONFIRMED" : "CANCELLED";
+            if (!next.equals("CONFIRMED") && closeTasks != null) {
+                Integer paymentConflict = db.queryForObject(
+                    "SELECT COUNT(*) FROM ux_payment p WHERE p.request_id=? AND ("
+                        + "p.state<>'OPEN' OR p.amount_cents<>? OR p.user_id<>? "
+                        + "OR EXISTS(SELECT 1 FROM ux_payment_receipt rc WHERE rc.payment_id=p.id))",
+                    Integer.class,
+                    request,
+                    o.get("price_cents"),
+                    user
+                );
+                if (paymentConflict != null && paymentConflict > 0) {
+                    throw new Problem(409, "PAYMENT_STATE_CONFLICT");
+                }
+            }
             int changed = db.update("UPDATE ux_order SET state=? WHERE id=? AND state='PENDING_CONFIRM'", next, o.get("id"));
             if (changed == 1 && projection != null) {
                 projection.changed((String) o.get("id"));
@@ -482,6 +496,23 @@ public class Trading {
         if (db.update("UPDATE ux_invalidation SET generation=?,created_at=CURRENT_TIMESTAMP(3) WHERE cache_key=?", gen, key) == 0) {
             db.update("INSERT INTO ux_invalidation(cache_key,generation,created_at) VALUES(?,?,CURRENT_TIMESTAMP(3))", key, gen);
         }
+    }
+
+    public void expireAccepted(long user, String id) {
+        legacy();
+        var initial = result(user, id);
+        tx.run(() -> {
+            activity(initial.activityId());
+            var rows = requests("WHERE id=? AND user_id=? FOR UPDATE", id, user);
+            if (rows.isEmpty()) {
+                return null;
+            }
+            Request current = rows.get(0);
+            if ("ACCEPTED".equals(current.state()) && !now().isBefore(current.deadline())) {
+                finish(current, "EXPIRED", "PROCESS_DEADLINE", now());
+            }
+            return null;
+        });
     }
 
     public void expireRequests() {

@@ -134,7 +134,14 @@ public class DelayedClose {
             String.class
         );
         for (String id : ids) {
-            close(id);
+            try {
+                close(id);
+            } catch (Problem conflict) {
+                if (!"PAYMENT_STATE_CONFLICT".equals(conflict.code)) {
+                    throw conflict;
+                }
+                failures.increment();
+            }
         }
     }
 

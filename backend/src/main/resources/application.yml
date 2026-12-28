@@ -74,6 +74,11 @@ upgrade:
   backlog-sample-ms: 250
   repair-batch: 100
   repair-delay-ms: 1000
+  reconciliation:
+    enabled: ${RECONCILIATION_ENABLED:true}
+    batch: ${RECONCILIATION_BATCH:50}
+    partitions-per-tick: ${RECONCILIATION_PARTITIONS_PER_TICK:4}
+    interval-ms: ${RECONCILIATION_INTERVAL_MS:5000}
   rate-user: 5
   rate-activity: 200
   backlog-limit: 5000

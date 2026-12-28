@@ -55,7 +55,13 @@ public class CustomerRequests {
     }
     private void refreshExpired(long user) {
         var expired=db.queryForList("SELECT request_id FROM ux_order WHERE user_id=? AND state='PENDING_CONFIRM' AND confirm_until<=CURRENT_TIMESTAMP(3) LIMIT 20",String.class,user);
-        for(String request:expired) trading.transition(user,request,"expire");
+        for(String request:expired) {
+            try {
+                trading.transition(user,request,"expire");
+            } catch(Problem conflict) {
+                if(!"PAYMENT_STATE_CONFLICT".equals(conflict.code)) throw conflict;
+            }
+        }
     }
     public Detail get(long user,String value,boolean byKey) {
         refreshExpired(user);
