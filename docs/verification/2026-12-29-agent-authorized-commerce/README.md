@@ -14,6 +14,7 @@
 | **R2（高）** | 确认/撤销提示仅按 `action` 分支判断，过期或跨标签已撤销时仍误报“已加入候补队列”或“已登记撤销” | `frontend/src/MandateConsole.jsx` 新增 `describeActionOutcome(action, updated)`：仅当 `state === 'ACTIVE'` 且 `waitlistState ∈ {WAITING, PROMOTING, PROMOTED}` 时提示入队；`EXPIRED`/`REVOKED`/`CONFLICT`/`CONSUMED` 与 `EXECUTING && cancelRequested` 严格按服务端返回状态渲染 | Playwright `R2.1–R2.5`（正常确认、过期确认、跨标签先撤销后确认、已成交撤销、核实中撤销）+ 后端状态断言 |
 | **R3（中）** | 切换委托时旧 `detail` 未清空且慢请求响应可能覆盖新选中的委托 | `frontend/src/MandateConsole.jsx` 引入 `detailLoading`、`userRef`/`selectedIdRef` 与递增序号 `detailSeqRef`/`actionSeqRef`；切换 `selectedId` 立即清空旧 `detail`/`feedback` 并隐藏操作按钮；丢弃过期 `GET`/`POST` 响应（不覆盖新选中的委托详情与提示） | Playwright `R3.1`（700ms 延迟 `GET B` 期间旧详情 A 及按钮立即消失）+ `R3.2`（700ms 延迟 `POST A` 在切到 B 后被丢弃，B 详情与提示完整保留） |
 | **R4（中）** | `localLife=true` 时 `LifeApp.jsx` 仅在 `/events` 挂载 `LegacyTickets`，根路径 `/#/mandates/...` 落到首页 | `frontend/src/life/LifeApp.jsx` 监听 `hashchange` 并在匹配 `#/mandates...` 时挂载 `LegacyTickets`；`frontend/src/LegacyTickets.jsx` 在 `view === 'mandates'` 时保留 hash 不被覆盖 | Playwright `R4` 分别在 `localLife=false` 与 `localLife=true` 下新开标签访问确认链接、撤销链接、越权 ID 链接，全部只读定位（`0 POST`） |
+| **R5（中，二轮新增）** | `localLife=true` 下从外部确认/撤销链接进入后，点击站内首页（`.ll-brand`）或菜单时 `pushState` 未同步清空 `hashRoute`，页面仍停留在委托页 | `frontend/src/life/LifeApp.jsx` 在 `go()`、`popstate`、`hashchange` 统一同步 `pathname+search` 与 `location.hash` | Playwright `R5.1–R5.2` 覆盖确认/撤销入口点击首页、发现页及浏览器后退/前进，URL 与视图一致且 `0 POST`（合计 16/16 通过） |
 
 ---
 

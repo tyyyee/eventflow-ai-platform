@@ -75,6 +75,9 @@ function createHarness() {
       if (req.method === 'GET' && apiPath.startsWith('/catalog/shops')) {
         return sendJson(200, { items: [], total: 0, categories: [], areas: [] })
       }
+      if (req.method === 'GET' && apiPath.startsWith('/local/')) {
+        return sendJson(200, { items: [], total: 0, categories: [], areas: [], tags: [], feed: [], posts: [] })
+      }
 
       // GET /v2/account/purchase-mandates -> JSON ARRAY (exact TradeMandates.list contract)
       if (req.method === 'GET' && apiPath === '/account/purchase-mandates') {
@@ -374,6 +377,57 @@ try {
 
     checks.push(`R4 (${label}): confirm, revoke, and foreign external links work read-only with 0 POSTs`)
   }
+
+  // =========================================================================
+  // R5: localLife=true navigation out of mandate confirm/revoke links + back/forward
+  // =========================================================================
+  resetMandates()
+  state.localLife = true
+
+  // R5.1 Confirm link -> click .ll-brand (Home) -> click 发现 (/discover) -> Back -> Back -> Forward
+  const tabNavConfirm = await ctx.newPage()
+  tabNavConfirm.on('pageerror', e => pageErrors.push(e.message))
+  await tabNavConfirm.goto(`${origin}/#/mandates/${idA}`)
+  await tabNavConfirm.locator(`[data-mandate-id="${idA}"]`).waitFor({ timeout: 5000 })
+  await tabNavConfirm.locator('.ll-brand').click()
+  await tabNavConfirm.locator('.mandate-console').waitFor({ state: 'detached', timeout: 5000 })
+  assert.equal(new URL(tabNavConfirm.url()).pathname, '/', 'R5.1: clicking .ll-brand must navigate to /')
+  assert.equal(new URL(tabNavConfirm.url()).hash, '', 'R5.1: hash must be cleared on Home navigation')
+
+  await tabNavConfirm.locator('.ll-desktop-nav a[href="/discover"]').click()
+  await tabNavConfirm.waitForFunction(() => location.pathname === '/discover' && location.hash === '')
+  assert.equal(await tabNavConfirm.locator('.mandate-console').count(), 0, 'R5.1: /discover must not render mandate console')
+
+  await tabNavConfirm.goBack()
+  await tabNavConfirm.waitForFunction(() => location.pathname === '/' && location.hash === '')
+  assert.equal(await tabNavConfirm.locator('.mandate-console').count(), 0, 'R5.1: back to / keeps Home rendered')
+
+  await tabNavConfirm.goBack()
+  await tabNavConfirm.locator(`[data-mandate-id="${idA}"]`).waitFor({ timeout: 5000 })
+  assert.equal(new URL(tabNavConfirm.url()).hash, `#/mandates/${idA}`, 'R5.1: second back returns to confirm hash')
+
+  await tabNavConfirm.goForward()
+  await tabNavConfirm.locator('.mandate-console').waitFor({ state: 'detached', timeout: 5000 })
+  assert.equal(new URL(tabNavConfirm.url()).pathname, '/', 'R5.1: forward returns to Home')
+  assert.equal(state.postLog.length, 0, 'R5.1: navigation + back/forward must produce 0 write POSTs')
+  await tabNavConfirm.close()
+  checks.push('R5.1 (localLife=true): confirm link -> Home -> Discover -> Back/Forward keeps URL & view synced with 0 POSTs')
+
+  // R5.2 Revoke link -> click .ll-brand (Home) -> Back returns to revoke entry (still read-only)
+  const tabNavRevoke = await ctx.newPage()
+  tabNavRevoke.on('pageerror', e => pageErrors.push(e.message))
+  await tabNavRevoke.goto(`${origin}/#/mandates/${idA}?action=revoke`)
+  await tabNavRevoke.locator(`[data-mandate-id="${idA}"]`).waitFor({ timeout: 5000 })
+  await tabNavRevoke.getByText('页面不会自动撤销').waitFor()
+  await tabNavRevoke.locator('.ll-brand').click()
+  await tabNavRevoke.locator('.mandate-console').waitFor({ state: 'detached', timeout: 5000 })
+  assert.equal(new URL(tabNavRevoke.url()).pathname, '/', 'R5.2: clicking .ll-brand from revoke entry navigates to /')
+  await tabNavRevoke.goBack()
+  await tabNavRevoke.locator(`[data-mandate-id="${idA}"]`).waitFor({ timeout: 5000 })
+  await tabNavRevoke.getByText('页面不会自动撤销').waitFor()
+  assert.equal(state.postLog.length, 0, 'R5.2: revoke entry navigation + back must produce 0 write POSTs')
+  await tabNavRevoke.close()
+  checks.push('R5.2 (localLife=true): revoke link -> Home -> Back restores read-only revoke entry with 0 POSTs')
 
   assert.equal(pageErrors.length, 0, `Unexpected browser pageerrors: ${pageErrors.join('; ')}`)
   await writeFile(join(outputDir, 'summary.json'), JSON.stringify({ passed: true, checks, pageErrors }, null, 2))
