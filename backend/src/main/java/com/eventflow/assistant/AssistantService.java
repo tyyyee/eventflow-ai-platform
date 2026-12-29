@@ -86,7 +86,7 @@ public class AssistantService {
         if(ids.isEmpty())return null;String id=ids.get(0),owner=UUID.randomUUID().toString();Instant now=now();
         if(db.update("UPDATE ux_assistant_run SET status='RUNNING',owner=?,lease_until=? WHERE id=? AND deadline>? AND (status='QUEUED' OR (status='RUNNING' AND lease_until<?))",owner,Timestamp.from(now.plusSeconds(30)),id,Timestamp.from(now),Timestamp.from(now))!=1)return null;
         var row=db.queryForMap("SELECT * FROM ux_assistant_run WHERE id=?",id);
-        return new Claim(id,(String)row.get("session_id"),((Number)row.get("user_id")).longValue(),(String)row.get("message"),owner,(String)row.get("mode"),((Timestamp)row.get("deadline")).toInstant(),decode((String)row.get("checkpoint_json"),Checkpoint.class));
+        return new Claim(id,(String)row.get("session_id"),((Number)row.get("user_id")).longValue(),(String)row.get("message"),owner,(String)row.get("mode"),((Timestamp)row.get("deadline")).toInstant(),decode((String)row.get("checkpoint_json"),Checkpoint.class),(String)row.get("request_key"));
     });}
     private void save(Claim claim,Checkpoint cp){
         String value=encode(cp);if(value.length()>150000)throw new Problem(400,"ASSISTANT_CONTEXT_LIMIT");

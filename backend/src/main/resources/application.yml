@@ -85,6 +85,21 @@ upgrade:
     batch: ${MANDATES_BATCH:20}
     lease-seconds: ${MANDATES_LEASE_SECONDS:30}
     max-unknown-checks: ${MANDATES_MAX_UNKNOWN_CHECKS:10}
+  mcp:
+    enabled: ${MCP_ENABLED:false}
+    endpoint: ${MCP_ENDPOINT:/v2/mcp}
+    loopback-only: ${MCP_LOOPBACK_ONLY:true}
+    token-secret: ${MCP_TOKEN_SECRET:}
+    token-ttl-seconds: ${MCP_TOKEN_TTL_SECONDS:300}
+  agent-isolation:
+    enabled: ${AGENT_ISOLATION_ENABLED:true}
+    query-concurrency: ${AGENT_QUERY_CONCURRENCY:8}
+    draft-concurrency: ${AGENT_DRAFT_CONCURRENCY:4}
+    model-concurrency: ${AGENT_MODEL_CONCURRENCY:4}
+    acquire-timeout-ms: ${AGENT_ACQUIRE_TIMEOUT_MS:100}
+    query-rate-per-min: ${AGENT_QUERY_RATE_PER_MIN:30}
+    draft-rate-per-min: ${AGENT_DRAFT_RATE_PER_MIN:10}
+    model-rate-per-min: ${AGENT_MODEL_RATE_PER_MIN:15}
   rate-user: 5
   rate-activity: 200
   backlog-limit: 5000

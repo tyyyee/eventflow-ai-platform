@@ -6,6 +6,7 @@ import Payment from './Payment'
 import TicketAssistant from './TicketAssistant'
 import PurchaseFeedback from './PurchaseFeedback'
 import PipelineMonitor from './PipelineMonitor'
+import MandateConsole from './MandateConsole'
 import { resolveEventPoster } from './eventPosters'
 import './styles.css'
 import './ticket.css'
@@ -135,9 +136,20 @@ function AuthForm({ close, done }) {
   )
 }
 
+function parseMandateHash() {
+  const hash = window.location.hash || ''
+  const match = hash.match(/^#\/mandates(?:\/([0-9a-fA-F-]{36}))?(?:\?(.*))?$/)
+  if (!match) return null
+  const params = new URLSearchParams(match[2] || '')
+  return { id: match[1] || null, action: params.get('action') || '' }
+}
+
 export default function LegacyTickets({ localLife = false }) {
+  const initialMandate = parseMandateHash()
   const [session, setSession] = useState(null), [ready, setReady] = useState(false), [auth, setAuth] = useState(false)
-  const [view, setViewState] = useState(location.pathname.includes('/orders') ? 'orders' : 'discover'), [notice, setNotice] = useState(''), [authError, setAuthError] = useState('')
+  const [view, setViewState] = useState(initialMandate ? 'mandates' : (location.pathname.includes('/orders') ? 'orders' : 'discover')), [notice, setNotice] = useState(''), [authError, setAuthError] = useState('')
+  const [mandateId, setMandateId] = useState(initialMandate?.id || null)
+  const [mandateAction, setMandateAction] = useState(initialMandate?.action || '')
   const [savedItems, setSavedItems] = useState(() => localLife ? [] : readSaved())
   const [savedFeedback, setSavedFeedback] = useState('')
   const [query, setQuery] = useState(''), [category, setCategory] = useState(''), [area, setArea] = useState(''), [sort, setSort] = useState('recommended'), [page, setPage] = useState(1), [showAllCategories, setShowAllCategories] = useState(false)
@@ -195,6 +207,19 @@ export default function LegacyTickets({ localLife = false }) {
   }, [user, localLife])
 
   useEffect(() => { const sync = e => acceptSession(e.detail); window.addEventListener('life-session', sync); return () => window.removeEventListener('life-session', sync) }, [])
+  useEffect(() => {
+    const onHash = () => {
+      const parsed = parseMandateHash()
+      if (parsed) {
+        setMandateId(parsed.id)
+        setMandateAction(parsed.action)
+        setSelected(null)
+        setViewState('mandates')
+      }
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
   useEffect(() => { const timer = setInterval(() => setTick(Date.now()), 1000); return () => clearInterval(timer) }, [])
   useLayoutEffect(() => { window.scrollTo({ top: viewScroll.current[view] || 0, behavior: 'instant' }) }, [view])
   useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(''), 8000); return () => clearTimeout(timer) }, [notice])
@@ -480,6 +505,17 @@ export default function LegacyTickets({ localLife = false }) {
   function resetFilters() { setQuery(''); setCategory(''); setArea(''); setSort('recommended'); setPage(1) }
   function clearFilter(setter, value = '') { setter(value); setPage(1) }
   function goOrders() { if (!session) setAuth(true); setSelected(null); setView('orders') }
+  function openMandate(id, action = '') {
+    setMandateId(id || null)
+    setMandateAction(action || '')
+    setSelected(null)
+    if (id) {
+      window.location.hash = `#/mandates/${id}${action ? `?action=${encodeURIComponent(action)}` : ''}`
+    } else {
+      window.location.hash = '#/mandates'
+    }
+    setView('mandates')
+  }
 
   const unresolved = pending.filter(x => !orders?.items.some(item => item.requestKey === x.key))
   const allCategories = catalog?.categories || []
@@ -498,6 +534,7 @@ export default function LegacyTickets({ localLife = false }) {
           <button aria-label="我的收藏" className={view === 'saved' ? 'active' : ''} onClick={() => { setSelected(null); setView('saved') }}><Heart size={17} fill={view === 'saved' ? 'currentColor' : 'none'} />收藏{savedItems.length > 0 && <span className="count saved-count">{savedItems.length}</span>}</button>
           <button aria-label="活动规划" className={view === 'plan' ? 'active' : ''} onClick={() => { setSelected(null); setView('plan') }}><Sparkles size={17} />规划</button>
           <button aria-label="智能票务助手" className={view === 'assistant' ? 'active' : ''} onClick={() => { setSelected(null); setView('assistant') }}><BrainCircuit size={17} />助手</button>
+          <button aria-label="委托候补授权" className={view === 'mandates' ? 'active' : ''} onClick={() => openMandate(mandateId)}><ShieldCheck size={17} />委托</button>
           <button aria-label="我的票夹" className={view === 'orders' ? 'active' : ''} onClick={goOrders}><Ticket size={17} />票夹{orders?.pendingCount > 0 && <span className="count">{orders.pendingCount}</span>}</button>
           <button aria-label="运行监控" className={view === 'monitor' ? 'active' : ''} onClick={() => { setSelected(null); setView('monitor') }}><Activity size={17} />监控</button>
         </nav>
@@ -623,8 +660,9 @@ export default function LegacyTickets({ localLife = false }) {
           ? <><div className="saved-summary"><Heart size={18} fill="currentColor" /><span>已收藏 {savedItems.length} 场活动</span><small>保存在当前浏览器 · 余票与价格以详情实时信息为准</small></div><div className="shop-grid saved-grid">{savedItems.map(shop => <EventCard key={shop.id} shop={shop} saved open={setSelected} toggle={toggleSaved} />)}</div></>
           : <div className="empty saved-empty"><span className="empty-icon"><Heart size={31} /></span><h2>还没有收藏活动</h2><p className="muted">点击活动卡片右上角的爱心，就能保存在当前浏览器，方便下次查看。</p><button className="primary" onClick={() => setView('discover')}>去发现活动 <ArrowRight size={16} /></button></div>}
       </> : view === 'plan' ? <Planner session={session} openAuth={() => setAuth(true)} sessionFailure={sessionFailure} />
-        : view === 'assistant' ? <TicketAssistant key={user || 'guest'} session={session} openAuth={() => setAuth(true)} openActivity={activity => { setAssistantTarget(activity.activityId); setSelected(activity.shopId) }} openOrders={goOrders} sessionFailure={sessionFailure} />
-          : view === 'monitor' ? <PipelineMonitor catalog={catalog} traces={traces} />
+        : view === 'assistant' ? <TicketAssistant key={user || 'guest'} session={session} openAuth={() => setAuth(true)} openActivity={activity => { setAssistantTarget(activity.activityId); setSelected(activity.shopId) }} openOrders={goOrders} openMandate={openMandate} sessionFailure={sessionFailure} />
+          : view === 'mandates' ? <MandateConsole session={session} selectedId={mandateId} initialAction={mandateAction} onSelectId={id => { setMandateId(id); setMandateAction(''); if (id) window.location.hash = `#/mandates/${id}` }} openAuth={() => setAuth(true)} sessionFailure={sessionFailure} />
+            : view === 'monitor' ? <PipelineMonitor catalog={catalog} traces={traces} />
             : <>
               <div className="heading"><div><p className="eyebrow">MY TICKETS</p><h1>我的票夹</h1><p className="muted">异步抢票结果、倒计时支付、候补与退款记录。</p></div><button className="outline" onClick={() => setRefresh(x => x + 1)} disabled={!session || busy}><RefreshCw size={16} />刷新</button></div>
               {!session ? <div className="empty"><UserRound size={32} /><h2>登录后查看你的订单</h2><button className="primary" onClick={() => setAuth(true)}>登录 / 注册</button></div> : <>

@@ -17,7 +17,7 @@ function readIntent(user, session) {
   } catch { return null }
 }
 
-export default function TicketAssistant({ localLife=false, session, openAuth, openActivity, openOrders, sessionFailure }) {
+export default function TicketAssistant({ localLife=false, session, openAuth, openActivity, openOrders, openMandate, sessionFailure }) {
   const user = session?.user.id
   const samples=localLife?['主校区预算50元，推荐咖啡店','换成东校区的，其他条件不变','对比这几家店','第一个有什么优惠券？','看看我的券包','优惠券过期后还能用吗？']:examples
   const [sessions, setSessions] = useState([]), [id, setId] = useState(null), [data, setData] = useState(null)
@@ -153,6 +153,26 @@ export default function TicketAssistant({ localLife=false, session, openAuth, op
               </article>)}</div>}
               {turn.reply?.rules.map(rule => <article className="assistant-rule" key={`${rule.activityId || 'common'}-${rule.title}`}><strong>{rule.title}</strong><p>{rule.terms}</p>{rule.notice && <p className="muted small">{rule.notice}</p>}</article>)}
               {turn.reply?.orders.map(order => <article className="assistant-order" key={order.requestId}><h3><Ticket size={16}/>{order.title}</h3><p>{order.description}</p>{order.confirmUntil && <p className="muted small">支付截止：{when(order.confirmUntil)}</p>}<small className="muted">请求编号：{order.requestId}</small></article>)}
+              {turn.reply?.mandate && (
+                <article className="assistant-order">
+                  <h3><Ticket size={16}/>{turn.reply.mandate.activityTitle || turn.reply.mandate.title || `活动 #${turn.reply.mandate.activityId || ''}`}</h3>
+                  {turn.reply.mandate.notice && <p>{turn.reply.mandate.notice}</p>}
+                  {turn.reply.mandate.maxAmountCents != null && <p className="muted small">预算上限：¥{money(turn.reply.mandate.maxAmountCents)}{turn.reply.mandate.priceCents != null ? ` · 当前票价：¥${money(turn.reply.mandate.priceCents)}` : ''}</p>}
+                  {turn.reply.mandate.expiresAtShanghai && <p className="muted small">有效期截止：{turn.reply.mandate.expiresAtShanghai}</p>}
+                  {turn.reply.mandate.authorizationId && <small className="muted">授权编号：{turn.reply.mandate.authorizationId}</small>}
+                  {turn.reply.mandate.authorizationId && openMandate && (
+                    <div style={{ marginTop: 8 }}>
+                      <button
+                        className="outline"
+                        onClick={() => openMandate(turn.reply.mandate.authorizationId, turn.reply.mandate.tool === 'cancel_purchase_mandate' ? 'revoke' : '')}
+                      >
+                        {turn.reply.mandate.tool === 'cancel_purchase_mandate' ? '前往站内撤销页核实' : turn.reply.mandate.requiresUserConfirmation ? '前往站内确认页核对并确认' : '打开委托详情'}
+                        <ArrowRight size={15}/>
+                      </button>
+                    </div>
+                  )}
+                </article>
+              )}
               {(turn.reply?.kind === 'ORDERS' || turn.reply?.orders.length > 0) && <button className="outline" onClick={openOrders}>打开我的票夹<ArrowRight size={15}/></button>}
               {!turn.reply?.local && turn.reply?.sources.length > 0 && <p className="assistant-source">依据：{turn.reply.activities.length ? '已发布活动与交易余票查询' : turn.reply.rules.length ? '平台及活动已发布规则' : '本人请求与订单记录'} · {when(turn.reply.checkedAt)} 查询</p>}
             </>}

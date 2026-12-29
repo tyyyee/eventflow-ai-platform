@@ -21,8 +21,9 @@ public final class AssistantData {
     public record Order(String requestId,String title,String requestState,String orderState,String description,
         Instant confirmUntil,Instant checkedAt,String sourcePath) {}
     public record Reply(String kind,String text,List<Activity> activities,List<Rule> rules,List<Order> orders,
-        List<String> sources,Instant checkedAt,String errorCode,JsonNode local) {
-        public Reply(String kind,String text,List<Activity> activities,List<Rule> rules,List<Order> orders,List<String> sources,Instant checkedAt,String errorCode){this(kind,text,activities,rules,orders,sources,checkedAt,errorCode,null);}
+        List<String> sources,Instant checkedAt,String errorCode,JsonNode local,JsonNode mandate) {
+        public Reply(String kind,String text,List<Activity> activities,List<Rule> rules,List<Order> orders,List<String> sources,Instant checkedAt,String errorCode){this(kind,text,activities,rules,orders,sources,checkedAt,errorCode,null,null);}
+        public Reply(String kind,String text,List<Activity> activities,List<Rule> rules,List<Order> orders,List<String> sources,Instant checkedAt,String errorCode,JsonNode local){this(kind,text,activities,rules,orders,sources,checkedAt,errorCode,local,null);}
     }
     public static class State {
         public boolean shopDefaultsApplied;
@@ -39,8 +40,10 @@ public final class AssistantData {
         public State state=new State();
         public Criteria searchGuard;
         public boolean localEnabled;
+        public boolean mandateEnabled;
         public Map<String,String> shopGuard;
         public JsonNode localResult;
+        public JsonNode mandateResult;
         public List<JsonNode> localEvidence=new ArrayList<>();
         public List<ObjectNode> messages=new ArrayList<>();
         public int modelCalls,toolCalls,tokens,decisions;
@@ -60,6 +63,8 @@ public final class AssistantData {
         String errorCode,int modelCalls,int toolCalls,Integer totalTokens,Instant createdAt) {}
     public record Step(int number,String tool,String outcome,long elapsedMs) {}
     public record Claim(String id,String sessionId,long user,String message,String owner,String mode,
-        Instant deadline,Checkpoint checkpoint) {}
+        Instant deadline,Checkpoint checkpoint,String requestKey) {
+        public Claim(String id,String sessionId,long user,String message,String owner,String mode,Instant deadline,Checkpoint checkpoint){this(id,sessionId,user,message,owner,mode,deadline,checkpoint,id);}
+    }
     public record ModelAnswer(ObjectNode message,int tokens) {}
 }

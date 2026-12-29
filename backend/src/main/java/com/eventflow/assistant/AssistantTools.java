@@ -15,9 +15,11 @@ public class AssistantTools {
     private final AssistantOrders orders;
     private final ObjectMapper json;
     @org.springframework.beans.factory.annotation.Autowired(required=false) private com.eventflow.LocalAssistantTools local;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) private com.eventflow.MandateAgentTools mandateTools;
     public boolean localEnabled(){return local!=null&&local.enabled();}
+    public boolean mandateEnabled(){return mandateTools!=null&&mandateTools.enabled();}
     public Object localContext(long user){return localEnabled()?local.context(user):Map.of();}
-    public boolean allowed(String name){return ALLOWED.contains(name)||(localEnabled()&&com.eventflow.LocalAssistantTools.NAMES.contains(name));}
+    public boolean allowed(String name){return ALLOWED.contains(name)||(localEnabled()&&com.eventflow.LocalAssistantTools.NAMES.contains(name))||(mandateEnabled()&&com.eventflow.MandateAgentTools.NAMES.contains(name));}
     public AssistantTools(AssistantCatalog catalog,AssistantOrders orders,ObjectMapper json) {this.catalog=catalog;this.orders=orders;this.json=json;}
     public static final Set<String> ALLOWED=Set.of("search_activities","get_activity","get_rules","get_my_orders","get_my_order","ask_clarification");
     private static final Set<String> FILTERS=Set.of("dateFrom","dateTo","campus","category","query","maxPriceCents","hourFrom","hourTo","sort");
@@ -46,6 +48,28 @@ public class AssistantTools {
         return id;
     }
     public JsonNode execute(String name,JsonNode args,long user,Checkpoint cp) {
+        return execute(name,args,user,cp,"web",null);
+    }
+    public JsonNode execute(String name,JsonNode args,long user,Checkpoint cp,String sessionId,String runRequestKey) {
+        if(com.eventflow.MandateAgentTools.NAMES.contains(name)) {
+            if(!mandateEnabled())throw new Problem(403,"ASSISTANT_TOOL_FORBIDDEN");
+            JsonNode out=switch(name) {
+                case "preview_checkout" -> mandateTools.previewCheckout(user,"web",args);
+                case "create_purchase_mandate" -> mandateTools.createPurchaseMandate(user,"web",sessionId+":"+runRequestKey,args);
+                case "cancel_purchase_mandate" -> mandateTools.cancelPurchaseMandate(user,"web",args);
+                case "query_payment_refund" -> mandateTools.queryPaymentRefund(user,"web",args);
+                default -> throw new Problem(403,"ASSISTANT_TOOL_FORBIDDEN");
+            };
+            cp.mandateResult=out;
+            cp.view=switch(name) {
+                case "preview_checkout" -> "MANDATE_PREVIEW";
+                case "create_purchase_mandate" -> "MANDATE_DRAFT";
+                case "cancel_purchase_mandate" -> "MANDATE_CANCEL";
+                default -> "MANDATE_STATUS";
+            };
+            cp.evidenceAt=catalog.now();
+            return out;
+        }
         if(localEnabled()&&com.eventflow.LocalAssistantTools.NAMES.contains(name))return local.execute(name,args,user,cp);
         if(!ALLOWED.contains(name))throw new Problem(403,"ASSISTANT_TOOL_FORBIDDEN");
         switch(name) {

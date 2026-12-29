@@ -69,7 +69,10 @@ public class TradeMandates {
         String paymentId,
         String paymentState,
         String refundState,
-        String notice
+        String notice,
+        String activityTitle,
+        Integer currentPriceCents,
+        Instant saleEndsAt
     ) {}
 
     public record Claimed(
@@ -666,10 +669,31 @@ public class TradeMandates {
         if ("CONSUMED".equals(state) && amountCents == null && exec != null && exec.get("amount_cents") != null) {
             amountCents = ((Number) exec.get("amount_cents")).intValue();
         }
+        long activityId = ((Number) a.get("activity_id")).longValue();
+        String activityTitle = "活动 #" + activityId;
+        Integer currentPriceCents = null;
+        Instant saleEndsAt = null;
+        var actRows = db.queryForList(
+            "SELECT a.price_cents,a.ends_at,o.title AS offer_title,s.name AS shop_name FROM ux_activity a LEFT JOIN ux_offer o ON o.activity_id=a.id LEFT JOIN ux_shop s ON s.id=o.shop_id WHERE a.id=?",
+            activityId
+        );
+        if (!actRows.isEmpty()) {
+            var act = actRows.get(0);
+            currentPriceCents = ((Number) act.get("price_cents")).intValue();
+            saleEndsAt = ts(act, "ends_at");
+            Object sn = act.get("shop_name"), ot = act.get("offer_title");
+            if (sn != null && ot != null) {
+                activityTitle = sn + " · " + ot;
+            } else if (ot != null) {
+                activityTitle = ot.toString();
+            } else if (sn != null) {
+                activityTitle = sn.toString();
+            }
+        }
         return new MandateView(
             a.get("id").toString(),
             ((Number) a.get("user_id")).longValue(),
-            ((Number) a.get("activity_id")).longValue(),
+            activityId,
             ((Number) a.get("quantity")).intValue(),
             a.get("currency").toString(),
             ((Number) a.get("max_amount_cents")).intValue(),
@@ -694,7 +718,10 @@ public class TradeMandates {
             paymentId,
             paymentState,
             refundState,
-            notice
+            notice,
+            activityTitle,
+            currentPriceCents,
+            saleEndsAt
         );
     }
 

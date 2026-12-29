@@ -35,7 +35,7 @@ public final class DeepSeekAssistantModel implements AssistantModel {
             factory.setReadTimeout((int)Math.min(15000,Math.max(1,remaining-1000)));
             byte[] bytes=RestClient.builder().requestFactory(factory).build().post().uri(endpoint)
                 .header("Authorization","Bearer "+key).contentType(org.springframework.http.MediaType.APPLICATION_JSON)
-                .body(Map.of("model",model,"messages",cp.messages,"tools",schemas(json,cp.localEnabled),"tool_choice","auto",
+                .body(Map.of("model",model,"messages",cp.messages,"tools",schemas(json,cp.localEnabled,cp.mandateEnabled),"tool_choice","auto",
                     "max_tokens",1000,"temperature",0,"thinking",Map.of("type","disabled")))
                 .exchange((req,res)->{
                     if(!res.getStatusCode().is2xxSuccessful())throw new Problem(503,"ASSISTANT_MODEL_UNAVAILABLE");
@@ -85,7 +85,22 @@ public final class DeepSeekAssistantModel implements AssistantModel {
         } catch(Exception impossible){throw new IllegalStateException(impossible);}
     }
     public static List<Map<String,Object>> schemas(ObjectMapper json,boolean local){
-        var result=new ArrayList<>(schemas(json));if(!local)return result;
+        return schemas(json,local,false);
+    }
+    public static List<Map<String,Object>> schemas(ObjectMapper json,boolean local,boolean mandate){
+        var result=new ArrayList<>(schemas(json));
+        if(mandate) {
+            var mandateArgs=new LinkedHashMap<String,Object>();
+            mandateArgs.put("activityId",Map.of("type","integer","minimum",1,"description","Unique target activityId"));
+            mandateArgs.put("maxAmountCents",Map.of("type","integer","minimum",1,"maximum",10000000,"description","Max total payable amount in integer CNY cents"));
+            mandateArgs.put("expiresAt",Map.of("type","string","description","Absolute ISO-8601 deadline with explicit timezone offset or Z"));
+            var authIdArg=Map.<String,Object>of("authorizationId",Map.of("type","string","description","Own mandate UUID"));
+            result.add(schema("preview_checkout","Read-only preview of authoritative activity price, waitlist eligibility and budget check. Never holds tickets or guarantees price.",mandateArgs,List.of("activityId","maxAmountCents","expiresAt")));
+            result.add(schema("create_purchase_mandate","Create or replay a PENDING_CONFIRM delegated waitlist draft. Cannot confirm, enqueue or charge. User must confirm in trusted UI.",mandateArgs,List.of("activityId","maxAmountCents","expiresAt")));
+            result.add(schema("cancel_purchase_mandate","Generate trusted UI revoke entry for own mandate. Returns USER_CONFIRMATION_REQUIRED only; cannot revoke directly.",authIdArg,List.of("authorizationId")));
+            result.add(schema("query_payment_refund","Query own mandate, waitlist, order, simulated payment and refund status. Never returns secrets or channel IDs.",authIdArg,List.of("authorizationId")));
+        }
+        if(!local)return result;
         Map<String,Object> text=Map.of("type","string"),number=Map.of("type","integer","minimum",0);
         var filters=new LinkedHashMap<String,Object>();for(String k:List.of("q","category","campus","area","landmark","sort","excludedCategories","avoidedTags"))filters.put(k,Map.of("type",List.of("string","null")));
         for(String k:List.of("maxPriceCents","maxDistanceMeters","minRating","totalBudgetCents","people"))filters.put(k,Map.of("type",List.of("number","null"),"minimum",0));

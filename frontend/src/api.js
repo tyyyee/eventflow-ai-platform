@@ -61,6 +61,19 @@ const messages = {
   PLANNING_DISABLED: '智能规划尚未配置模型服务。', PLAN_KEY_CONFLICT: '规划请求标识已被其他内容使用。',
   TOO_MANY_PLANS: '已有规划任务正在执行，请稍后再试。', PLANNING_QUEUE_FULL: '规划任务较多，请稍后再试。',
   PLAN_NOT_FOUND: '规划任务不存在或已过期。', PLAN_TERMINAL: '规划任务已经结束。',
+  MANDATES_DISABLED: '委托候补功能暂未开启。',
+  MANDATE_NOT_FOUND: '未找到这条委托记录或无权访问。',
+  MANDATE_EXISTS: '你已为该活动创建过有效委托，请先处理原委托。',
+  MANDATE_EXPIRED: '该委托已超过有效期。',
+  MANDATE_NOT_PENDING: '该委托当前不是待确认状态，无法重复确认。',
+  MANDATE_TERMINAL: '该委托已进入终态，无法再修改。',
+  MANDATE_VERSION_CONFLICT: '委托状态已被更新，请刷新后重试。',
+  INVALID_EXPIRES_AT: '截止时间格式不正确，请提供带时区偏移的 ISO-8601 时间。',
+  INVALID_TOOL_ARGUMENTS: '工具参数不合法，请核对活动编号、预算和截止时间。',
+  IDEMPOTENCY_KEY_REQUIRED: '缺少稳定的请求幂等键，已拒绝创建草稿。',
+  IDEMPOTENCY_CONFLICT: '同一幂等键对应了不同的委托参数，请核实原草稿。',
+  AGENT_RATE_LIMITED: '助手工具请求较频繁，已触发隔离限流保护，请稍后再试。',
+  AGENT_CONCURRENCY_LIMITED: '助手并发槽位已满，已触发隔离保护，普通购票不受影响。',
 }
 export function explain(error) {
   return messages[error.code] || (error.status === 429 ? '请求较多，请稍后再试。' : error.status >= 500 ? '服务暂时繁忙，请稍后重试。' : '连接未完成，请检查网络后重试。')

@@ -7,6 +7,19 @@ import static com.eventflow.assistant.AssistantData.*;
 public final class AssistantReplies {
     private AssistantReplies() {}
     public static Reply render(Checkpoint cp,Instant now) {
+        if(cp.view.startsWith("MANDATE_")&&cp.mandateResult!=null) {
+            String notice=cp.mandateResult.path("notice").asText("");
+            String text=switch(cp.view) {
+                case "MANDATE_PREVIEW" -> notice.isBlank()?"已按当前活动信息生成只读预览，未锁票也不承诺保价。":notice;
+                case "MANDATE_DRAFT" -> notice.isBlank()?"已生成待确认委托草稿，尚未入队或扣款，请本人前往站内确认页核对后确认。":notice;
+                case "MANDATE_CANCEL" -> notice.isBlank()?"撤销委托需要本人在站内确认页操作，当前尚未撤销。":notice;
+                default -> notice.isBlank()?"已查询本人委托及模拟支付/退款状态。":notice;
+            };
+            List<String> sources=new ArrayList<>();
+            if(cp.mandateResult.hasNonNull("apiPath"))sources.add(cp.mandateResult.path("apiPath").asText());
+            else if(cp.mandateResult.hasNonNull("detailUrl"))sources.add(cp.mandateResult.path("detailUrl").asText());
+            return new Reply(cp.view,text,List.of(),List.of(),List.of(),sources,cp.evidenceAt==null?now:cp.evidenceAt,null,null,cp.mandateResult.deepCopy());
+        }
         if(cp.view.startsWith("LOCAL_")&&cp.localResult!=null){String kind=cp.localResult.path("kind").asText();String text=switch(kind){
             case "SHOPS" -> cp.localResult.path("data").path("shops").isEmpty()?"没有找到同时满足这些条件的小店。可以明确调整预算、距离或分类后再查。":"按你的条件找到这些小店。人均和评分来自当前店铺信息，距离为直线距离，不能据此判断等位时间。";
             case "COMPARE" -> "以下按同一组公开信息比较这些店，未提供的字段暂无法确认。";

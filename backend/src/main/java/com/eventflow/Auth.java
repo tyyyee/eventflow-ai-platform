@@ -29,6 +29,10 @@ public class Auth extends OncePerRequestFilter {
     private boolean laboratory;
     @Value("${upgrade.metrics-token:}")
     private String metricsToken="";
+    @Value("${upgrade.mcp.enabled:false}")
+    private boolean mcpEnabled;
+    @Value("${upgrade.mcp.endpoint:/v2/mcp}")
+    private String mcpEndpoint="/v2/mcp";
     public Auth(@Value("${upgrade.auth-secret}") String secret) {
         if(secret.length()<32) throw new IllegalArgumentException("UPGRADE_AUTH_SECRET must contain at least 32 characters");
         this.secret=secret.getBytes(StandardCharsets.UTF_8);
@@ -61,6 +65,7 @@ public class Auth extends OncePerRequestFilter {
                 } else if(req.getContentLengthLong()>6*1024*1024) throw new Problem(413,"BODY_TOO_LARGE");
             }
             String path=req.getRequestURI();
+            if(mcpEnabled && path.equals(mcpEndpoint)) { chain.doFilter(req,res);return; }
             boolean health=safe && (path.equals("/actuator/health") || path.startsWith("/actuator/health/"));
             String authorization=req.getHeader("Authorization");
             boolean metrics=metrics(path,safe,authorization);

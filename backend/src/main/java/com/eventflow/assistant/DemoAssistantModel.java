@@ -25,6 +25,7 @@ public final class DemoAssistantModel implements AssistantModel {
     }
     public ModelAnswer next(Checkpoint cp,String request,Instant now,long remaining) {
         Set<String> called=called(cp);String text=request.trim();
+        if(cp.mandateEnabled&&called.isEmpty()){ModelAnswer m=mandate(cp,text);if(m!=null)return m;}
         if(cp.localEnabled&&called.isEmpty()){ModelAnswer local=local(cp,text);if(local!=null)return local;}
         if(!called.isEmpty()) {
             if(cp.localEnabled&&called.contains("get_my_coupons")&&!called.contains("search_policies")&&text.matches(".*(怎么|为什么|怎么办|还能|规则|不能|用不了).*"))return call("search_policies",json.createObjectNode().put("q",text));
@@ -124,6 +125,36 @@ public final class DemoAssistantModel implements AssistantModel {
         if(text.contains("安静"))a.put("q","安静");if(text.matches(".*(不吃辣|不要辣|清淡).*")){a.put("avoidedTags","麻辣");a.put("q","不辣选项");}if(text.contains("不限预算"))a.putNull("maxPriceCents");if(text.contains("不限校区"))a.putNull("campus");if(text.contains("不限类型"))a.putNull("category");
         if(text.matches(".*(更便宜|便宜点|便宜一点).*"))a.put("cheaper",true);if(text.contains("近一点"))a.put("sort","distance");
         return call("search_shops",a);
+    }
+    private ModelAnswer mandate(Checkpoint cp,String text) {
+        Matcher uuid=Pattern.compile("[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}").matcher(text);
+        if(text.matches(".*(撤销.*委托|取消.*委托).*")) {
+            if(!uuid.find())return ask("goal");
+            return call("cancel_purchase_mandate",json.createObjectNode().put("authorizationId",uuid.group()));
+        }
+        if(text.matches(".*(委托.*状态|候补进度|委托.*进度|委托.*退款|查询.*委托).*")) {
+            if(!uuid.find())return ask("goal");
+            return call("query_payment_refund",json.createObjectNode().put("authorizationId",uuid.group()));
+        }
+        if(text.matches(".*(委托候补|有退票.*买|退票.*帮我买|预览|实时价格).*")) {
+            Matcher actId=Pattern.compile("(?:活动|场次|activityId)[#:：\\s]*([0-9]{1,18})").matcher(text);
+            String targetId=actId.find()?actId.group(1):cp.state.selectedActivityId;
+            if(targetId==null&&cp.state.candidates.size()==1)targetId=cp.state.candidates.get(0).activityId();
+            if(targetId==null)return ask("activity");
+            Matcher budget=Pattern.compile("(?:预算|不超过|最多|上限)[：:\\s]*(\\d+(?:\\.\\d{1,2})?)").matcher(text);
+            if(!budget.find())budget=Pattern.compile("(\\d+(?:\\.\\d{1,2})?)\\s*(?:元|块)(?:以内|以下|内)?").matcher(text);
+            if(!budget.find(0))return ask("budget");
+            int cents=new java.math.BigDecimal(budget.group(1)).movePointRight(2).intValueExact();
+            Matcher iso=Pattern.compile("(20\\d{2}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:\\d{2}))").matcher(text);
+            if(!iso.find())return ask("time");
+            var args=json.createObjectNode();
+            args.put("activityId",Long.parseLong(targetId));
+            args.put("maxAmountCents",cents);
+            args.put("expiresAt",iso.group(1));
+            boolean isPreview=text.contains("预览")||text.contains("实时价格");
+            return call(isPreview?"preview_checkout":"create_purchase_mandate",args);
+        }
+        return null;
     }
     private Integer position(String text) {
         Matcher m=Pattern.compile("第([一二三四五六七八12345678])(?:个|场|项)?").matcher(text);
