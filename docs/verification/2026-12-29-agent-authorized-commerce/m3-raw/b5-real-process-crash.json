@@ -1,0 +1,27 @@
+{
+  "experiment" : "B5_REAL_JVM_PROCESS_CRASH_AND_RESTART",
+  "pid1_crashed" : 43068,
+  "pid1_exitCode" : 137,
+  "pid2_recovered" : 36452,
+  "pid2_exitCode" : 0,
+  "authorizationId" : "910af8a7-3a66-45ff-8514-cd290f76d03f",
+  "executionId" : "13003cdd-a16e-4210-92bf-d92df188d492",
+  "channelId" : "agt_c_13003cdda16e421092bfd92df188d492",
+  "preRecovery" : {
+    "execState" : "PAYING",
+    "authState" : "EXECUTING",
+    "paymentReceiptRows" : 0,
+    "sandboxChargeRows" : 1
+  },
+  "postRecovery" : {
+    "authState" : "CONSUMED",
+    "activityAvailable" : 0,
+    "paymentState" : "PAID",
+    "paymentReceiptRows" : 1,
+    "execState" : "APPLIED",
+    "usedCount" : 1,
+    "orderState" : "CONFIRMED",
+    "sandboxChargeRows" : 1
+  },
+  "passed" : true
+}

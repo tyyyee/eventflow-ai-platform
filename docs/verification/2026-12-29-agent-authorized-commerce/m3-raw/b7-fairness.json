@@ -1,0 +1,44 @@
+{
+  "rounds" : [ {
+    "round" : 1,
+    "releaseCount" : 10,
+    "totalCandidates" : 41,
+    "overBudgetHeadSkipped" : true,
+    "expectedTop10EligibleUsers" : [ 80001, 80002, 80003, 80004, 80005, 80006, 80007, 80008, 80009, 80010 ],
+    "actualPromotedUsers" : [ 80001, 80002, 80003, 80004, 80005, 80006, 80007, 80008, 80009, 80010 ],
+    "promotedOrdinaryCount" : 5,
+    "promotedMandateCount" : 5,
+    "unjustifiedBypassCount" : 0,
+    "remainingWaitingCount" : 31,
+    "ordersCreated" : 10,
+    "availableAfter" : 0
+  }, {
+    "round" : 2,
+    "releaseCount" : 10,
+    "totalCandidates" : 41,
+    "overBudgetHeadSkipped" : true,
+    "expectedTop10EligibleUsers" : [ 80001, 80002, 80003, 80004, 80005, 80006, 80007, 80008, 80009, 80010 ],
+    "actualPromotedUsers" : [ 80001, 80002, 80003, 80004, 80005, 80006, 80007, 80008, 80009, 80010 ],
+    "promotedOrdinaryCount" : 5,
+    "promotedMandateCount" : 5,
+    "unjustifiedBypassCount" : 0,
+    "remainingWaitingCount" : 31,
+    "ordersCreated" : 10,
+    "availableAfter" : 0
+  }, {
+    "round" : 3,
+    "releaseCount" : 10,
+    "totalCandidates" : 41,
+    "overBudgetHeadSkipped" : true,
+    "expectedTop10EligibleUsers" : [ 80001, 80002, 80003, 80004, 80005, 80006, 80007, 80008, 80009, 80010 ],
+    "actualPromotedUsers" : [ 80001, 80002, 80003, 80004, 80005, 80006, 80007, 80008, 80009, 80010 ],
+    "promotedOrdinaryCount" : 5,
+    "promotedMandateCount" : 5,
+    "unjustifiedBypassCount" : 0,
+    "remainingWaitingCount" : 31,
+    "ordersCreated" : 10,
+    "availableAfter" : 0
+  } ],
+  "passed" : true,
+  "experiment" : "B7_FAIRNESS_INTERLEAVED_3_ROUNDS"
+}

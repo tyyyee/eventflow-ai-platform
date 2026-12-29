@@ -1,94 +1,52 @@
-# M3 实验设计方案：混合流量隔离、委托竞争压测与故障注入
+# M3 实验设计方案（已落实 Codex 评审修订口径）
 
 - **日期**：2026-12-29
-- **基线版本**：`feat/m2-agent-mcp`（M2 二次评审通过 + R5 导航修复）
-- **设计依据**：`docs/design/agent-authorized-commerce.md` 第 6 节（A6、B2–B8、C0–C2）
-- **当前状态**：**方案待评审**（本阶段仅提交实验设计方案，经 Codex 评审确认后再正式执行压测，不扩展新业务功能、不修改已验收的 M0/M1 交易核心语义）
+- **基线版本**：`feat/m2-agent-mcp`（R5 已关闭，M3 方案评审 `m3-plan-review.md` 有条件通过）
+- **设计依据**：`docs/design/agent-authorized-commerce.md` 第 6 节 + `m3-plan-review.md` 全部修订条款
+- **原则约束**：不扩展业务功能，不修改已验收的交易核心语义；禁止选择性删减失败轮次或篡改原始数据。
 
 ---
 
 ## 1. 实验环境与固定基线配置
 
-所有 M3 压测与故障注入均在**隔离的本地真实中间件环境**执行，不使用 H2 替代真实锁竞争与连接池行为：
-
-| 配置项 | 固定值 / 约束 | 说明 |
-|---|---|---|
-| 运行模式 | 单库主链路（`upgrade.core32.enabled=false`） | 与 M1/M2 验收范围一致 |
-| 数据库 | 本地独立 MySQL 8.0.31 实例（独立数据目录与临时端口） | 执行完整 Flyway `V1–V23`，不污染开发库 |
-| 缓存与库存预占 | 本地独立 Redis 实例（独立临时端口） | 真实执行 Lua 预占与释放 |
-| 消息队列 | 本地独立 RocketMQ 5.x（NameServer + Broker，临时端口） | 真实异步建单与延迟关单 |
-| JVM 与框架 | Java 17（`F:\Java17\JDK 17`）、Spring Boot 3.3.5 | 记录实际 JVM 参数与本机 CPU/内存规格 |
-| Web / DB 资源上限 | Tomcat `max-threads=48`、`max-connections=128`；Hikari `maximum-pool-size=12`、`connection-timeout=2000ms` | 固定不变，确保 C0/C1/C2 公平对比 |
-| 功能开关 | `upgrade.mandates.enabled=true`、`upgrade.mcp.enabled=true`、`upgrade.sandbox-payments=true`、`upgrade.reconciliation.enabled=true` | 唯一受控变量仅为 C1/C2 的 `upgrade.agent-isolation.enabled` |
-| 负载与数据隔离 | 每轮实验前清空业务表、重置 Redis 库存与活动余量、完成 10s 预热 | 消除冷启动、JIT 编译与顺序偏差 |
-
-> **负载来源诚实声明**：本阶段在无 `DEEPSEEK_API_KEY` 条件下，混合流量实验中的模型推理延迟采用**本地受控模拟慢模型（Synthetic Slow Model Stub）**制造稳定可复现的慢推理/超时负载，所有报表均明确标注为“模拟慢模型负载”，绝不与真实外部大模型评测混淆。
+- **运行模式**：单库 LEGACY 模式（`upgrade.core32.enabled=false`），`upgrade.mandates.enabled=true`、`upgrade.mcp.enabled=true`、`upgrade.sandbox-payments=true`。
+- **中间件**：本机独立隔离实例 MySQL 8.0.31（端口 `35307`）、Redis 3.2.100（端口 `38380`，DB `14`）、RocketMQ 5.3.2（NameServer `41876` / Broker `41911`）。
+- **固定资源上限**：Tomcat `max-threads=48`、`max-connections=128`；Hikari `maximum-pool-size=12`、`connection-timeout=2000ms`。
+- **每轮完全隔离**：每轮创建独立 MySQL 数据库（完整 Flyway `V1–V23`）、清空隔离 Redis DB、分配独立 RocketMQ Topic 与消费组（`m3-orders-{runId}-r{i}` / `m3-grp-{runId}-r{i}` / `m3-close-{runId}-r{i}`）；停止发压后等待在途完成并限时排空（上限 25s），单列任何排空残留，再执行全量逐请求终态对账。
 
 ---
 
-## 2. 实验一：混合流量隔离对照实验（C0 / C1 / C2）
+## 2. 实验一：混合流量隔离对照实验（C0 / C1 / C2，固定到达率 + 均衡 9 轮）
 
-### 2.1 对照组与受控变量
+### 2.1 固定到达率与均衡顺序
 
-| 组别 | 普通交易负载 | Agent / MCP 干扰负载 | 资源隔离开关 | 目的 |
-|---|---|---|---|---|
-| **C0（基线）** | 恒定普通抢票并发（`N_trade = 16` 并发，目标总量 `1,200` 笔/轮） | 无 | `agent-isolation.enabled=true`（无干扰流量） | 建立纯净普通购票延迟与吞吐基线 |
-| **C1（混合无隔离）** | 与 C0 完全相同 | 高频 MCP 工具查询（`preview_checkout` + `query_payment_refund`，`N_tool = 32` 并发）+ 模拟慢模型推理（`N_model = 16` 并发，每次 800ms 延迟/20% 2000ms 超时） | **`agent-isolation.enabled=false`**（仅关闭新增资源隔离，保留身份、Scope、CSRF 与交易约束） | 观测无隔离时高频 Agent 与慢模型对普通交易的挤占程度 |
-| **C2（混合开启隔离）** | 与 C0 完全相同 | 与 C1 完全相同 | **`agent-isolation.enabled=true`**（`query-concurrency=8`, `draft-concurrency=4`, `model-concurrency=4`, `acquire-timeout-ms=100`, 单用户限流窗口） | 验证隔离保护下普通交易的 P95 与吞吐恢复效果及 Agent 拒绝代价 |
+- **普通交易（固定到达率）**：`40 req/s` × `30s` = 计划 **`1,200`** 次请求，来自 **`1,200` 名不同合格用户**，竞争同一热点活动（容量 `5,000`，避免售罄快速拒绝失真），每人限购一单；在途并发上限 `16`；预热使用独立活动与独立用户；不提前结束。
+- **统计完整性**：分别记录 `planned`、`sent`、`unsent`、`scheduleLateCount`、`scheduleLateP95Ms`、`clientTimeout`；明确区分 **成功受理（ACCEPTED）**、**异步建单（ORDERED）**、**确认支付（PAID，普通未支付单为 0）**，仅对**成功受理**请求计算 `P50/P95/P99`，另报全量成功比例 `accepted / planned`。
+- **C1 / C2 相同干扰序列回放**：预生成固定随机种子（`20261229L`）的带时间戳干扰序列，在每轮 C1 与 C2 中完全一致回放：
+  - **MCP 工具流**：固定 `60 req/s` × `30s` = `1,800` 次（在途上限 `32`），`preview_checkout` 与 `query_payment_refund` 各 50%，覆盖 8 个有效用户 × 2 个客户端、有效活动与有效委托目标；通过真实 HTTP Streamable MCP（`/v2/mcp`）执行。
+  - **模拟慢模型流**：固定 `8 req/s` × `30s` = `240` 次（在途上限 `16`），真实经过 `AssistantRuntime` → `AgentIsolationGuard(Lane.MODEL_INFERENCE)` → `SyntheticSlowAssistantModel`；分布为 70% 慢成功（800ms）、15% 极慢成功（1800ms，记为慢成功而非超时）、10% 真实截止超时（`ASSISTANT_BUDGET_EXCEEDED`）、5% 主动模型报错（`MODEL_UPSTREAM_ERROR`）。
+- **轮次顺序**：预实验校准并核对 MCP 拒绝计数后冻结参数，正式执行均衡 9 轮：**`C0, C1, C2` → `C1, C2, C0` → `C2, C0, C1`**（`012 / 120 / 201`）。
 
-### 2.2 样本规模、防失真设计与重复次数
+### 2.2 互斥结果口径（禁止重复归类）
 
-1. **防售罄失真**：普通购票活动容量设为 `5,000`（远大于单轮 `1,200` 笔目标请求），确保普通购票请求均为**真实成功受理与建单**，避免活动售罄后大量 409 快速拒绝拉低延迟统计。
-2. **重复与交替顺序**：每组执行 **3 轮**，按交替顺序运行 **`C0 → C1 → C2 → C2 → C1 → C0 → C0 → C1 → C2`**（共 9 轮），每轮包含 `10s` 预热 + `30s` 正式采样（或完成固定请求数），轮间重置数据。
-3. **预实验校准**：正式 9 轮前先跑 1 次短预实验确认 C1 在本地 12 连接池 / 48 Tomcat 线程下是否能观测到对普通交易的真实干扰；如 C1 干扰不明显，先记录现象并适度调高 Agent 并发或查询密度（保持 C1 与 C2 完全一致），若仍无显著干扰则如实报告“本次负载下未观察到隔离收益”。
+- **MCP 请求互斥桶**：解析 HTTP 状态码、JSON-RPC 错误及 `CallToolResult.isError` 内部 JSON `status`/`error`，互斥归类为：`ok`、`rateLimited429`（`AGENT_RATE_LIMITED`）、`concurrencyLimited503`（`AGENT_CONCURRENCY_LIMITED`）、`toolBusinessError`、`protocolOrHttpError`、`clientTimeout`、`unsent`（总和严格等于 `planned`）。
+- **慢模型请求互斥桶**：`slowSuccess`、`rateLimited429`、`concurrencyLimited503`、`deadlineTimeout`、`activeModelError`、`unsent`（总和严格等于 `planned`）。
 
-### 2.3 采集指标（逐轮原值 + 3 轮中位数）
+### 2.3 验收判据
 
-- **普通交易侧（仅统计成功受理/成交请求，禁止混入快速拒绝）**：
-  - 成功受理延迟：`P50` / `P95` / `P99`（ms）
-  - 受理吞吐（req/s）与异步建单成交吞吐（orders/s）
-  - 错误率（5xx）、拒绝率（429/503）、Hikari 连接获取等待时间（ms）、MySQL `ux_activity` 行锁等待时间（ms）
-- **Agent / MCP 侧**：
-  - 总调用量、成功率、限流拒绝率（`429 AGENT_RATE_LIMITED`）、并发拒绝率（`503 AGENT_CONCURRENCY_LIMITED`）、模型超时率、工具调用 `P95`、并发槽位占用峰值
-- **一致性核验**：每轮结束后自动执行全表核对（`available + PENDING_CONFIRM + CONFIRMED == capacity`，`0` 超卖、`0` 重单、`0` 孤儿扣款）。
-
-### 2.4 验收判据
-
-- **C2 vs C0**：普通交易成功受理 **P95 增幅 ≤ 10%**，成功受理吞吐 **下降 ≤ 5%**，全表一致性 100% 通过。
-- **C2 vs C1**：如实列出延迟/吞吐改善差值与 Agent 拒绝率代价；未达标项不篡改，直接定位瓶颈并记录。
+- **C2 vs C0**：普通交易成功受理 `P95` 增幅 ≤ 10%，成功受理交付吞吐下降 ≤ 5%，每轮全量逐请求终态与库存/Redis 对账 100% 通过。
+- **C2 vs C1**：如实报告普通交易改善值及 Agent 成功量、限流率、并发拒绝代价；若无明显收益亦保留原始结果。
 
 ---
 
-## 3. 实验二：委托竞争与公平性压测（B2 / B4 / B7 / B8 实库规模化验证）
+## 3. 实验二与实验三：B 组实库竞争、公平性、故障注入与真实进程重启
 
-| 编号 | 实验场景 | 数据规模与方法 | 重复次数 | 通过判据 |
-|---|---|---|---|---|
-| **E2-1（B2 实库）** | 单授权 100 并发竞争 | 售罄后确认 1 份委托，暂停自动领取，正常关单释放 100 张并同步 Redis；用 `CyclicBarrier` 启动 100 个任务同时竞争该授权，并重复投递 MQ 消息与回执 | 3 轮 | 每轮均满足：`ux_auth_execution` 记录数=1、有效订单=1、`CHARGED`=1、`APPLIED`=1、`used_count`=1、余票=99 |
-| **E2-2（B4 实库）** | 撤销与扣款高并发竞态 | 同步屏障分别构造“撤销先提交”与“扣款先提交”两组竞态 | 各 100 次（共 200 次） | 撤销先提交组新扣款=0；扣款先提交组全部收敛为 `CONSUMED` 或 `REFUNDED`；`0` 笔撤销后新扣款、`0` 笔错误回队、`0` 笔永久占用 |
-| **E2-3（B7 实库）** | 1,000 份不同用户委托争抢 100 张释放票 + 混排公平性 | 先售罄，创建并确认 1,000 份不同用户有效委托（预留充足有效期，控制原订单不提前过期），通过正常关单精确释放 100 张；另设 20 普通候补 + 20 委托混排争抢 10 张小样本，并注入 1 个队首超预算故障样本 | 1 轮大规模 + 3 轮混排 | 精确新增 100 笔成交、其余 900 份保持排队、0 超卖、0 重单；记录调度批量、实际成交总耗时与成交吞吐（不以入队速率冒充）；混排无系统性插队且队首故障不阻塞后续候选 |
-| **E2-4（B8 实库）** | 普通购票零回归与 SQL 零侵入 | 相同普通购票负载下（`mandates.enabled=true`），抓统计/SQL 审计核对普通订单消费路径 | 3 轮 | 普通订单消费 0 次访问 `ux_trade_authorization` / `ux_auth_execution`，与 V22 基线无结构性退化 |
+- **B1 / B2 / B4 / B5（8 阶段）/ B6 / B7（1000 抢 100 单轮观察）/ B8（真实 V22 vs V23 基线对照）**：通过 `M1AcceptanceVerificationTest` 在本轮同一真实 MySQL + Redis 环境下完整复跑并归档原始输出；B7 1000 抢 100 明确限定为单轮观察，B8 明确报告 V22 vs V23 SQL 次数、吞吐、P95、持锁时间及三类历史请求核验。
+- **B7 混排公平性专项（3 轮）**：`M3ContentionAndCrashRecoveryTest` 构造 20 普通候补 + 20 委托混排（含队首超预算故障样本）争抢 10 张释放票，保存完整排队顺序、资格变化、领取顺序、跳过原因、无理由越位数（要求为 `0`）与剩余队列。
+- **B5 真实隔离进程崩溃重启**：`M3ContentionAndCrashRecoveryTest` 启动独立子 JVM 进程 `M3ProcessCrashWorker`（PID1），在模拟扣款账本 `ux_sandbox_charge` 提交 `CHARGED` 后、回执 `ux_payment_receipt` 落库前调用 `Runtime.getRuntime().halt(137)` 真实杀停；随后启动第二个独立子 JVM 进程（PID2）执行恢复，留存前后 PID、原 `execution_id`、`channel_id`、崩溃前后数据库快照及收敛后 `CONSUMED`/`APPLIED`/`CHARGED=1` 证据。
 
 ---
 
-## 4. 实验三：全链路故障注入与崩溃恢复（B5 / B6 / 补充分支）
+## 4. 真实模型评测 A6（继续单列为待验收项）
 
-| 编号 | 故障注入点 | 验证方法 | 通过判据 |
-|---|---|---|---|
-| **E3-1（B5）** | 8 阶段中断重启（领取提交、Redis 预占、受理提交、建单、支付创建、模拟扣款提交、回执提交、渠道退款提交） | 通过现有 `Faults` 注入点在真实 MySQL+Redis 下制造中断并触发恢复调度 | 全部按原 `execution_id` 恢复收敛；模拟扣款成功丢响应仅补收回执不二次扣款；关单后迟到扣款仅退款 1 次；无库存重复释放 |
-| **E3-2（B6）** | `UNKNOWN` / `REVIEW` 异常与金额不符 | 覆盖 `UNKNOWN` 期间撤销、连续查单不可达、授权到期、查单恢复及渠道金额篡改 | `UNKNOWN` 与 `REVIEW` 均锁住原授权不开新尝试；查单恢复后按账本证据收敛；金额矛盾转 `REVIEW` 留待人工核查 |
-| **E3-3（补充分支）** | 断联与停用顺序 | ① 确认委托后关闭 MCP 入口与模型服务，释放库存验证仍可完成模拟成交；② 无库存时主动撤销与自然到期均能退出候补队列；③ 停用新委托后普通抢票与普通候补不受影响 | 3 个分支全部按设计语义收敛，无残留锁定 |
-
----
-
-## 5. 真实模型评测 A6（保留为待验收项）
-
-- 当前离线环境 `DEEPSEEK_API_KEY_SET=False`，设计第 199 行 A6 的 **真实模型 24 条中文用例（正常 / 歧义 / 拒绝 / 重放各 6 条）** 继续保留为 **待验收项**。
-- 现有 `DemoAssistantModel` 的 24 条用例单独归类为 **确定性 Stub 回归（24/24）**，不计入真实模型正确率。
-- 后续获得 API Key 后，按以下固定维度补跑并独立成表：模型名与版本、4 组各 6 条输入的预期动作与实测动作、总体正确率、失败样本明细、越权写操作数（目标为 `0`）。
-
----
-
-## 6. 交付产物与审批节奏
-
-1. **当前（方案评审）**：提交本实验设计方案 + R5 导航修复（含 Playwright 16/16 回归），暂停正式压测，等待 Codex 评审本方案。
-2. **评审通过后（M3 执行）**：编写隔离压测与故障注入执行入口（不改动业务核心语义），在本地真实 MySQL + Redis + RocketMQ 环境下执行实验一至三，将原始 CSV/JSON、控制台日志与汇总分析归档至 `docs/verification/<日期>-agent-authorized-commerce/`，再交由 Codex 独立复核。
+- 当前离线环境无 `DEEPSEEK_API_KEY`，A6 真实模型 24 条中文用例继续单列为**待验收项**；Stub 回归（24/24）与混合压测中的模拟慢模型负载均独立统计，绝不混入真实模型指标。
