@@ -13,12 +13,12 @@ import './life.css'
 import './refresh.css'
 
 export default function LifeApp(){
-  const [route,setRoute]=useState(location.pathname+location.search),[session,setSession]=useState(null),[ready,setReady]=useState(false),[auth,setAuth]=useState(false),[toast,setToast]=useState(''),[revision,setRevision]=useState(0)
+  const [route,setRoute]=useState(location.pathname+location.search),[hashRoute,setHashRoute]=useState(location.hash||''),[session,setSession]=useState(null),[ready,setReady]=useState(false),[auth,setAuth]=useState(false),[toast,setToast]=useState(''),[revision,setRevision]=useState(0)
   const owner=useRef(null),[landmark,setLandmark]=useState('main-east'),[position,setPosition]=useState(null),[locating,setLocating]=useState(false)
   function locate(){if(!navigator.geolocation){setToast('当前浏览器不支持定位，可继续选择校园地标。');return}setLocating(true);navigator.geolocation.getCurrentPosition(p=>{setPosition({latitude:p.coords.latitude,longitude:p.coords.longitude});setLocating(false);setToast('已按本次位置计算直线距离，位置不会发送给助手。')},()=>{setLocating(false);setToast('未获得定位，可继续选择校园地标找店。')},{enableHighAccuracy:false,timeout:8000,maximumAge:120000})}
   const go=to=>{history.pushState({},'',to);setRoute(to);window.scrollTo({top:0,behavior:'instant'})}
   function accept(value){owner.current=value?.user.id;bindAccount(value?.user.id);setSession(value);setRevision(n=>n+1)}
-  useEffect(()=>{const pop=()=>setRoute(location.pathname+location.search),sync=e=>accept(e.detail);window.addEventListener('life-session',sync);window.addEventListener('popstate',pop);api('/auth/me').then(accept).catch(e=>{if(e.status!==401)setToast(explain(e))}).finally(()=>setReady(true));return()=>{window.removeEventListener('popstate',pop);window.removeEventListener('life-session',sync)}},[])
+  useEffect(()=>{const pop=()=>{setRoute(location.pathname+location.search);setHashRoute(location.hash||'')},onHash=()=>setHashRoute(location.hash||''),sync=e=>accept(e.detail);window.addEventListener('life-session',sync);window.addEventListener('popstate',pop);window.addEventListener('hashchange',onHash);api('/auth/me').then(accept).catch(e=>{if(e.status!==401)setToast(explain(e))}).finally(()=>setReady(true));return()=>{window.removeEventListener('popstate',pop);window.removeEventListener('hashchange',onHash);window.removeEventListener('life-session',sync)}},[])
   useEffect(()=>{if(!toast)return;const t=setTimeout(()=>setToast(''),7000);return()=>clearTimeout(t)},[toast])
   useEffect(()=>{const fallback='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="600" height="400"><rect width="600" height="400" fill="#edf0e6"/><text x="300" y="210" text-anchor="middle" fill="#64735f" font-size="24">图片暂不可用</text></svg>');const failed=e=>{if(e.target instanceof HTMLImageElement&&e.target.src!==fallback)e.target.src=fallback};document.addEventListener('error',failed,true);return()=>document.removeEventListener('error',failed,true)},[])
   const profile=useLoad(session?'/account/profile':null,revision)
@@ -29,8 +29,10 @@ export default function LifeApp(){
   const path=route.split('?')[0], nav=[['/','首页',Home],['/discover','发现',Compass],['/events','活动',Ticket],['/assistant','助手',Sparkles],['/account','我的',UserRound]]
   const active=to=>to==='/'?path==='/'||path.startsWith('/shops'):path.startsWith(to)
   const context={session,ready,profile:profile.data,accept,write,go,route,notice:setToast,refresh,revision,openAuth:()=>setAuth(true),landmark,setLandmark,position,setPosition,locate,locating,sessionFailure}
+  const isMandateHash=/^#\/mandates(?:\/[0-9a-fA-F-]{36})?(?:\?.*)?$/.test(hashRoute)
   let content
-  if(path==='/'||path==='/shops')content=<Browse/>
+  if(isMandateHash)content=<div className="ll-ticket-shell"><LegacyTickets localLife key="mandates"/></div>
+  else if(path==='/'||path==='/shops')content=<Browse/>
   else if(/^\/shops\/\d+$/.test(path))content=<ShopDetail id={path.split('/')[2]}/>
   else if(path==='/discover')content=<Community/>
   else if(/^\/reviews\/[a-f0-9-]+$/.test(path))content=<ReviewPage id={path.split('/')[2]}/>

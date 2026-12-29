@@ -173,7 +173,7 @@ export default function LegacyTickets({ localLife = false }) {
   function setView(next) {
     viewScroll.current[view] = window.scrollY
     setViewState(next)
-    if (localLife) window.history.replaceState({}, '', next === 'orders' ? '/events/orders' : '/events')
+    if (localLife && next !== 'mandates') window.history.replaceState({}, '', next === 'orders' ? '/events/orders' : '/events')
   }
 
   function acceptSession(value) {

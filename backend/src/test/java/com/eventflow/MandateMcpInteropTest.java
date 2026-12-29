@@ -581,6 +581,37 @@ class MandateMcpInteropTest {
     }
 
     @Test
+    void r1AndR2_mandateListWireFormatIsJsonArrayAndConfirmReturnsActualState() throws Exception {
+        // Verify TradeMandates.list returns a List (serialized as JSON array, not {items: [...]})
+        Instant now = db.queryForObject("SELECT CURRENT_TIMESTAMP(3)", Timestamp.class).toInstant();
+        long soldOutActivity2 = 5003L;
+        db.update(
+            "INSERT INTO ux_activity (id, capacity, available, price_cents, starts_at, ends_at, process_until) VALUES (?, 10, 0, 29900, ?, ?, ?)",
+            soldOutActivity2, Timestamp.from(now.minusSeconds(3600)), Timestamp.from(saleEndsAt), Timestamp.from(saleEndsAt.plusSeconds(300))
+        );
+        var d1 = tradeMandates.createDraft(userA, "wire-k1-" + UUID.randomUUID(), soldOutActivityId, 50000, validExpiry);
+        var d2 = tradeMandates.createDraft(userA, "wire-k2-" + UUID.randomUUID(), soldOutActivity2, 30000, validExpiry);
+        var listed = tradeMandates.list(userA);
+        JsonNode listJson = json.valueToTree(listed);
+        assertTrue(listJson.isArray(), "GET /v2/account/purchase-mandates wire payload must be a JSON array");
+        assertEquals(2, listJson.size());
+
+        // Verify confirm on an expired draft returns EXPIRED (not ACTIVE) without creating a waitlist row
+        db.update("UPDATE ux_trade_authorization SET expires_at=? WHERE id=?", Timestamp.from(now.minusSeconds(5)), d1.id());
+        var expiredView = tradeMandates.confirm(userA, d1.id(), d1.version());
+        assertEquals("EXPIRED", expiredView.state());
+        assertNull(expiredView.waitlistState());
+        assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM ux_waitlist WHERE authorization_id=?", Integer.class, d1.id()));
+
+        // Verify revoke then confirm returns REVOKED (not ACTIVE)
+        var revokedView = tradeMandates.revoke(userA, d2.id(), d2.version());
+        assertEquals("REVOKED", revokedView.state());
+        var confirmAfterRevoke = tradeMandates.confirm(userA, d2.id(), revokedView.version());
+        assertEquals("REVOKED", confirmAfterRevoke.state());
+        assertNull(confirmAfterRevoke.waitlistState());
+    }
+
+    @Test
     void isolation_agentConcurrencyAndRateLimitDoNotAffectOrdinaryTrading() throws Exception {
         AgentIsolationGuard tightGuard = new AgentIsolationGuard(true, 1, 1, 1, 50L, 2, 2, 2);
         CountDownLatch entered = new CountDownLatch(1);
