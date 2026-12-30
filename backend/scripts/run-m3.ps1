@@ -6,6 +6,7 @@ param(
     [int]$RedisPort = 38480,
     [int]$NamesrvPort = 41976,
     [int]$BrokerPort = 42011,
+    [string]$EvidenceSubdir = 'm3-raw-r2',
     [switch]$SkipM1,
     [switch]$SkipCrashFairness,
     [switch]$SkipMixedBench,
@@ -24,7 +25,7 @@ $maven = Get-ChildItem -LiteralPath (Join-Path $env:USERPROFILE '.m2\wrapper\dis
 if (!$maven) { $maven = (Get-Command mvn.cmd).Source }
 
 $runId = [Guid]::NewGuid().ToString('N').Substring(0, 8)
-$evidenceDir = Join-Path $project 'docs\verification\2026-12-29-agent-authorized-commerce\m3-raw'
+$evidenceDir = Join-Path $project "docs\verification\2026-12-29-agent-authorized-commerce\$EvidenceSubdir"
 New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
 
 # Dedicated ASCII temp runtime directory (avoids Windows MySQL non-ASCII path bugs & guarantees 100% isolation)
