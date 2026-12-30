@@ -1,54 +1,83 @@
-# EventFlow｜高并发票务交易系统
+# EventFlow｜高并发票务与 Agent 授权交易系统
 
-面向演出、赛事等限时限量票务场景的高并发交易系统，聚焦后端交易核心链路：**热点行锁解耦与准入保护、Transactional Outbox + RocketMQ 可靠异步建单、延迟关单与模拟支付退款闭环、ShardingSphere-JDBC 4 库 × 8 表分库分表、多级缓存热点调优与故障注入验证**。
+> **High-Concurrency Ticketing & Agent-Authorized Commerce**
 
-> **技术栈**：Java 17 · Spring Boot 3.3 · MySQL 8 · Redis（Lua / Bloom Filter）· Caffeine · Apache RocketMQ 5.3.2 · ShardingSphere-JDBC（`-Psharding`）· React / Vite · Prometheus / Grafana
+面向演出、赛事等限时限量票务场景的高并发交易与智能体受限授权系统。项目在原有高并发交易底座（**热点行锁解耦与准入保护、Transactional Outbox + RocketMQ 可靠异步建单、延迟关单与模拟支付退款、V22 单库独立对账、ShardingSphere-JDBC 4 库 × 8 表分库分表、多级缓存调优**）之上，参考 Google AP2、蚂蚁 ACT 与 ACP 交易信任思想，构建了完整的 **Agent 委托候补授权、双状态机自动模拟支付、官方 MCP Java SDK 受控工具隔离与真实大模型闭环评测**体系。
+
+> **技术栈**：Java 17 · Spring Boot 3.3 · MySQL 8 · Redis（Lua / Bloom Filter）· Caffeine · Apache RocketMQ 5.3.2 · ShardingSphere-JDBC（`-Psharding`）· Official MCP Java SDK（`0.14.0`，Streamable HTTP `2025-06-18`）· DeepSeek LLM（`deepseek-flash`）· React / Vite · Playwright · Prometheus / Grafana
 
 ---
 
 ## 核心架构
 
 ```mermaid
-flowchart LR
-    Client["用户端 / 运营后台 (React + Vite)"] --> API["Spring Boot API (Cookie + CSRF + 限流)"]
+flowchart TB
+    User["用户 / 外部 MCP Client"] --> WebUI["Web 购票端 & 站内委托确认页 (React + Vite)"]
+    User --> AgentEntry["AI 购票助手 (DeepSeek LLM) / MCP Streamable HTTP (/v2/mcp)"]
+
+    subgraph AgentLayer["Agent 受控接入与流量隔离层 (M2)"]
+        AgentEntry --> Guard["前置安全护栏 + AgentIsolationGuard (独立限流/并发舱壁)"]
+        Guard --> MCPTools["4 个受控工具: preview_checkout / create_purchase_mandate / cancel_purchase_mandate / query_payment_refund"]
+    end
+
+    subgraph MandateLayer["受限授权与双状态机执行层 (V23 / M1)"]
+        MCPTools -->|仅生成 PENDING_CONFIRM 草稿| MandateDB[("ux_trade_authorization & ux_auth_execution")]
+        WebUI -->|本人站内确认 / 撤销| MandateDB
+        MandateDB -->|入队| Waitlist["统一候补队列 ux_waitlist (普通候补与委托共享)"]
+        Waitlist -->|租约领取 + 预算/期限校验| AutoPay["自动模拟支付 & MandateLedger 账本 (崩溃查账恢复)"]
+    end
 
     subgraph ReadPath["高并发读链路：多级缓存与回源保护"]
-        API --> L1["Caffeine 本地缓存 (逻辑过期)"]
-        L1 -->|Miss| BF["Bloom Filter (无效 ID 拦截)"]
+        WebUI --> L1["Caffeine 本地缓存 (逻辑过期)"]
+        L1 -->|Miss| BF["Bloom Filter"]
         BF -->|Pass| L2["Redis 缓存 (互斥重建 + 失效通知)"]
         L2 -->|Bounded Fallback| DBRead[("MySQL 活动库")]
     end
 
-    subgraph TradePath["高并发交易链路：准入保护、热点锁解耦与 Outbox 异步建单"]
-        API --> Gate["前置准入层 (Semaphore + Redis 限流 + 250ms 积压采样)"]
-        Gate --> Lua["Redis Lua 原子预占 + 资格校验 + Epoch 校验"]
-        Lua --> AcceptTx["MySQL 异步受理: epoch FOR SHARE + ux_request(V21 解除外键锁) + ux_outbox"]
-        AcceptTx --> Relay["Outbox Relay (FOR UPDATE SKIP LOCKED + 4 并发窗口 + 退避重试)"]
-        Relay --> MQOrder[["RocketMQ 5.3.2 建单 Topic"]]
-        MQOrder --> OrderConsumer["幂等建单消费 (ux_activity FOR UPDATE + 条件扣库)"]
-        OrderConsumer --> OrderTx["MySQL 事务: ux_order + ux_close_task + 补偿动作"]
-    end
-
-    subgraph PayClosePath["交易状态机：支付回调、延迟关单与迟到付款退款闭环"]
-        OrderTx --> CloseRelay["DelayedClose 发送器 (setDeliverTimeMs)"]
-        CloseRelay --> MQClose[["RocketMQ 延迟关单 Topic"]]
-        MQClose --> CloseConsumer["关单消费 + MySQL 定时兜底扫描"]
-        API --> PaySvc["模拟支付服务 (SANDBOX_PAYMENTS)"]
-        PaySvc <-->|CAS 条件更新 + 行锁协调| CloseConsumer
-        PaySvc -->|关单后迟到付款 / 重复扣款| RefundJob["持久化退款任务 ux_refund + 幂等渠道账本"]
-    end
-
-    subgraph ScaleObs["水平拆分与可观测"]
-        OrderTx --> Sharding["订单查询 32 分表投影 / 可选 CORE32 (4 库 × 8 表)"]
-        API --> Prom["Prometheus / Grafana + 库存不变量巡检"]
+    subgraph TradeCore["高并发交易核心：热点锁解耦、Outbox 异步建单、对账与分片"]
+        WebUI --> Gate["准入层 (Semaphore + Redis 限流 + 250ms 积压采样)"]
+        AutoPay --> Gate
+        Gate --> Lua["Redis Lua 原子预占 + 资格/Epoch 校验"]
+        Lua --> AcceptTx["MySQL 受理: epoch FOR SHARE + ux_request(V21 无外键锁) + ux_outbox"]
+        AcceptTx --> Relay["Outbox Relay (SKIP LOCKED + 4 并发窗口)"]
+        Relay --> MQOrder[["RocketMQ 5.3.2 建单 / 延迟关单 Topic"]]
+        MQOrder --> OrderSvc["幂等建单 + 延迟关单 + CAS 支付退款 + V22 独立交易对账"]
+        OrderSvc --> Sharding["订单查询 32 分表 / 可选 CORE32 (4 库 × 8 表)"]
     end
 ```
 
 ---
 
-## 核心交易时序
+## 核心时序设计
 
-### 1. 热点行锁解耦与 Outbox → RocketMQ 可靠异步建单
+### 1. Agent 受限授权候补与崩溃可恢复自动支付（V23 / M1–M2）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 用户
+    participant A as AI 助手 / MCP Server (/v2/mcp)
+    participant UI as 站内可信确认页 (MandateConsole)
+    participant M as TradeMandates (双状态机)
+    participant W as 统一候补队列 (ux_waitlist)
+    participant T as 交易核心 (Lua/Outbox/Order)
+    participant L as 模拟渠道账本 (MandateLedger)
+
+    U->>A: "活动 5001 退票时 500 元以内帮我候补，截止..."
+    A->>M: create_purchase_mandate (受控工具，携带服务端注入 userId)
+    M-->>A: 返回 PENDING_CONFIRM 草稿 + 站内确认链接 (不入队、不扣款)
+    U->>UI: 本人核对活动、最高预算、截止时间后点击确认
+    UI->>M: POST /v2/mandates/{id}/confirm (校验本人 + version)
+    M->>W: 同事务置为 ACTIVE 并加入统一候补队列
+    Note over W,T: 其他用户取消或超时关单释放库存
+    W->>M: 领取候补，开启执行记录 ux_auth_execution (租约 + fence token)
+    M->>T: 复用 Redis Lua 预占 + Outbox 异步建单 (关联 mandate_id -> order_id)
+    M->>M: 行锁内复核授权未过期、未撤销、金额 <= 预算、归属一致
+    M->>L: 稳定幂等键扣款写入 ux_sandbox_charge
+    Note over M,L: 若扣款提交后、回执写入前 JVM 强制终止 (halt 137)<br/>重启后按原执行标识查账恢复，收敛为单笔扣款 + 订单 CONFIRMED
+```
+
+### 2. 热点行锁解耦与 Outbox → RocketMQ 可靠异步建单
 
 ```mermaid
 sequenceDiagram
@@ -65,28 +94,21 @@ sequenceDiagram
     A->>A: 参数校验 + Semaphore 槽位 + 250ms 积压快照检查
     A->>R: 用户/活动限流 + 售罄提示检查
     alt 触发 429 / 503 / 409
-        A-->>U: 直接快速失败 (0 库存预占、0 DB 写入；丢响应可走 GET /v2/requests/by-key)
+        A-->>U: 直接快速失败 (0 库存预占、0 DB 写入)
     else 准入通过
         A->>R: Lua 原子校验资格 + 预占库存 + 校验 Epoch
-        alt 售罄 / 重复抢购 / Epoch 失效
-            R-->>A: 拒绝并返回原因
-            A-->>U: 返回明确状态
-        else 预占成功
-            A->>DB: epoch FOR SHARE + 快照读活动 + 写 ux_request(V21 解除外键锁) + ux_outbox
-            DB-->>A: 事务提交成功 (不阻塞于消费端 ux_activity FOR UPDATE)
-            A-->>U: 返回 202 已受理 (requestId)
-            O->>DB: FOR UPDATE SKIP LOCKED 领取待发 Outbox (4 并发窗口)
-            O->>MQ: 发送建单消息 (仅 SEND_OK 才标记 sent_at)
-            Note over O,DB: 若发 MQ 后、标记 sent_at 前崩溃 (send-before-mark)<br/>重启后租约过期重发，由消费端幂等兜底
-            MQ->>C: 投递建单消息
-            C->>DB: 锁 ux_activity FOR UPDATE，条件扣减 + 写 ux_order + 写 ux_close_task
-            Note over C,MQ: 若提交后 ACK 丢失 (commit-before-ack)<br/>Broker 重投时读取终态直接幂等返回，不重复建单
-            C-->>MQ: 消费成功 (ACK)
-        end
+        A->>DB: epoch FOR SHARE + 快照读活动 + 写 ux_request(V21 解除外键锁) + ux_outbox
+        DB-->>A: 事务提交成功 (不阻塞于消费端 ux_activity FOR UPDATE)
+        A-->>U: 返回 202 已受理 (requestId)
+        O->>DB: FOR UPDATE SKIP LOCKED 领取待发 Outbox (4 并发窗口)
+        O->>MQ: 发送建单消息 (仅 SEND_OK 才标记 sent_at)
+        MQ->>C: 投递建单消息
+        C->>DB: 锁 ux_activity FOR UPDATE，条件扣减 + 写 ux_order + 写 ux_close_task
+        C-->>MQ: 消费成功 (ACK)
     end
 ```
 
-### 2. 模拟支付、RocketMQ 延迟关单与迟到付款自动退款
+### 3. 模拟支付、RocketMQ 延迟关单与迟到付款自动退款
 
 ```mermaid
 sequenceDiagram
@@ -97,32 +119,23 @@ sequenceDiagram
     participant MQ as RocketMQ 延迟关单
     participant D as DelayedClose 消费者
 
-    Note over DB,MQ: 建单时同事务写入 ux_close_task，发送绝对时间戳延迟消息
-
     par 支付回调路径
         U->>P: 支付成功通知 (paymentId, channelId, amount)
-        P->>DB: 校验归属/金额 + 按 channelId 唯一去重
+        P->>DB: 校验订单/支付单/回调三方金额与用户归属 + channelId 唯一去重
         P->>DB: CAS 条件更新 ux_order (PENDING_CONFIRM -> CONFIRMED)
-        alt CAS 成功 (订单未关闭且未过期)
+        alt CAS 成功
             P->>DB: 记回执 APPLIED + 标记支付单 PAID + 完成关单任务
-            P-->>U: 返回 APPLIED (出票确认)
         else CAS 失败 (订单已 EXPIRED / CANCELLED 或已 PAID)
             P->>DB: 记回执 REFUND_PENDING + 持久化退款任务 ux_refund
-            P-->>U: 返回 REFUND_PENDING (不复活订单/不重复扣库存)
         end
     and 延迟关单路径 (含 MySQL 兜底扫描)
         MQ->>D: 到达截止时间触发关单
-        D->>DB: CAS 条件更新 ux_order (PENDING_CONFIRM -> EXPIRED)
-        alt 首次关闭成功
-            D->>DB: 同事务回补 MySQL 库存 + 写 Redis 库存恢复动作 RESTORE
-        else 订单已 CONFIRMED 或已 EXPIRED
-            D-->>MQ: 幂等结束，不覆盖已支付订单、不重复回补库存
-        end
+        D->>DB: 校验无未决支付异常后 CAS 更新 ux_order -> EXPIRED，同事务回补库存 + 写 RESTORE 动作
     end
 
     loop 后台退款补偿任务 (指数退避重试，上限 60s)
-        P->>DB: 独立事务写入模拟渠道退款账本 ux_sandbox_refund (channelId 唯一)
-        P->>DB: 本地事务标记 ux_refund.done_at、回执与支付单 REFUNDED
+        P->>DB: 校验请求/订单/支付单归属一致后写入 ux_sandbox_refund (channelId 唯一)
+        P->>DB: 标记 ux_refund.done_at、回执与支付单 REFUNDED
     end
 ```
 
@@ -132,52 +145,58 @@ sequenceDiagram
 
 | 模块 | 实现机制 | 关键类 / 验收文档 |
 | :--- | :--- | :--- |
-| **热点行锁解耦与准入保护** | 定位 `ux_request` 外键隐式锁与消费端 `ux_activity FOR UPDATE` 冲突，通过 V21 解除物理外键 + `ux_reservation_epoch FOR SHARE` 共享锁解耦受理与建单；前置 Semaphore + Redis 限流 + 250ms 积压采样拦截过载 | `Admission` · `Trading` · `Reservations` · [2026-12-25 抢票链路对照实验](docs/verification/2026-12-25-trade-path/README.md) · [2026-12-21 热点锁验收](docs/verification/2026-12-21-hotspot-lock-and-admission/README.md) |
-| **Outbox + RocketMQ 异步建单** | 请求表与 `ux_outbox` 同事务提交；`Delivery` 采用 `FOR UPDATE SKIP LOCKED` 租约领取、有界并发窗口与退避重试，仅 `SEND_OK` 标记已发；消费端幂等、毒消息持久化落 `ux_mq_poison` | `Delivery` · `RocketMessageBus` · [RocketMQ 改造与验收](docs/engineering/RocketMQ迁移与验收.md) |
-| **交易状态机与支付退款闭环** | RocketMQ 5.3.2 延迟消息 + MySQL `ux_close_task` 定时兜底扫描；CAS 条件更新协调支付与关单并发；模拟支付重复回调去重、双渠道多扣与关单后迟到付款自动退款 | `DelayedClose` · `Payments` · `PaymentApi` · [2026-12-16 故障闭环验收](docs/verification/2026-12-16-payment-fault-closed-loop/README.md) |
-| **订单分库分表（CORE32）** | 基于 ShardingSphere-JDBC 按 `user_id` 将订单及关联交易表拆分至 **4 库 × 8 表**，通过绑定表、Snowflake 与订单定位目录支持交易路由及订单号查询；支持增量镜像与迁移校验回退 | `com.eventflow.core32.*` · `OrderProjection` · [核心业务分库分表](docs/learning/09-核心业务分库分表-按参考文档学习.md) |
-| **多级缓存与回源保护** | Caffeine → Redis → MySQL 多级缓存；Bloom Filter 拦截无效 ID；逻辑过期 + 互斥锁重建缓解击穿；Redis 异常时限制数据库回源并发 | `ShopCache` · `ShopBloom` · `CacheCircuit` · [百万级缓存压测](docs/verification/2026-10-30-cache-million/README.md) |
-| **候补补位与可观测** | 售罄后候补排队，释放票额沿用统一预占建单规则；集成 Prometheus / Grafana 监控与库存不变量巡检 | `Waitlists` · `BusinessMetrics` |
+| **热点行锁解耦与准入保护（V21）** | 定位 `ux_request` 外键隐式锁与消费端 `ux_activity FOR UPDATE` 冲突，通过 V21 解除物理外键 + `ux_reservation_epoch FOR SHARE` 解耦受理与建单；前置 Semaphore + Redis 限流 + 250ms 积压采样拦截过载 | `Admission` · `Trading` · `Reservations` · [热点锁对照实验](docs/verification/2026-12-25-trade-path/README.md) |
+| **Outbox + RocketMQ 异步建单** | 请求表与 `ux_outbox` 同事务提交；`Delivery` 采用 `FOR UPDATE SKIP LOCKED` 租约领取、4 并发窗口与退避重试，仅 `SEND_OK` 标记已发；消费端幂等与毒消息落库 `ux_mq_poison` | `Delivery` · `RocketMessageBus` · [RocketMQ 改造与验收](docs/engineering/RocketMQ迁移与验收.md) |
+| **交易状态机与单库独立对账（V22 / M0）** | RocketMQ 5.3.2 延迟关单 + `ux_close_task` 兜底扫描；CAS 协调支付与关单并发；支付回调三方金额与归属校验；V22 独立交易对账引擎自动收敛可修复异常，金额/归属冲突转 `MANUAL` 人工核验 | `Payments` · `DelayedClose` · `TradeReconciliation` · [M0 对账验收](docs/verification/2026-12-27-agent-authorized-commerce/README.md) |
+| **Agent 授权交易与自动模拟支付（V23 / M1）** | 授权状态机（`ux_trade_authorization`）与执行状态机（`ux_auth_execution`）分离建模；复用统一候补队列；数据库租约 + fence token + 锁内复核过期/撤销/预算/全链路归属绑定；`MandateLedger` 模拟渠道账本支持崩溃查账恢复 | `TradeMandates` · `MandateLedger` · `Waitlists` · [M1 授权交易验收](docs/verification/2026-12-28-agent-authorized-commerce/README.md) |
+| **官方 MCP SDK 与站内可信确认（M2）** | 集成官方 MCP Java SDK（`mcp-core 0.14.0`，Streamable HTTP `/v2/mcp`），仅暴露 4 个受控工具（严禁暴露扣款/确认/回执接口）；`AgentIsolationGuard` 隔离并发与限流；站内 `MandateConsole` 本人确认/撤销；运行时对 `IDEMPOTENCY_CONFLICT` / `MANDATE_EXISTS` 确定性早停 | `MandateMcpServerConfig` · `MandateAgentTools` · `AgentIsolationGuard` · `AssistantRuntime` · [M2 验收报告](docs/verification/2026-12-29-agent-authorized-commerce/README.md) |
+| **分库分表（CORE32）与多级缓存** | ShardingSphere-JDBC 按 `user_id` 拆分至 **4 库 × 8 表**（Snowflake + 订单定位目录）；Caffeine + Redis + Bloom Filter 多级缓存与回源并发保护 | `com.eventflow.core32.*` · `ShopCache` · `ShopBloom` · [百万级缓存压测](docs/verification/2026-10-30-cache-million/README.md) |
 
 ---
 
-## 实测压测与故障注入验收数据
+## 实测压测、故障注入与真实大模型评测数据
 
-> 以下数据均来自本仓库留档的真实本地压测与故障注入实验，已标明测试环境与边界条件，不夸大为线上集群极限。
+> 以下数据均来自本仓库留档的真实本地压测、故障注入与真实在线大模型评测实验，已如实标明实验条件、未达标项与边界，不夸大为线上集群极限。
 
 ### 1. 热点行锁解耦本地对照实验（2026-12-25）
 
-- **测试条件**：独立 MySQL 8.0.31 + Redis + RocketMQ 5.3.2，Java 17 / Spring Boot，对比旧方案（活动行 `FOR UPDATE` + 请求表物理外键）与优化方案（`epoch FOR SHARE` + V21 解除外键），三轮中位数（详见 [完整报告](docs/verification/2026-12-25-trade-path/README.md)）。
+- **测试条件**：独立 MySQL 8.0.31 + Redis + RocketMQ 5.3.2，三轮中位数（详见 [完整报告](docs/verification/2026-12-25-trade-path/README.md)）。
 
 | 并发 | 组别 | 已受理并建单 | HTTP 202 P95（ms） | 端到端建单 P95（s） | 建单 TPS | MySQL 累计行锁等待（s） |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
 | 48 | 优化前（A 组） | 900 / 900 | 1,031 | 17.61 | 33.76 | 105.38 |
 | 48 | **优化后（B 组）** | 900 / 900 | **824（-20.1%）** | **13.71（-22.2%）** | **35.47（+5.1%）** | **9.39（-91.1%）** |
 
-- 正式统计 18 轮、11,700 次请求，11,342 笔已受理请求均生成唯一订单，库存差异与未决预占均为 0。
+### 2. M3 委托竞争、公平性、真实 JVM 强杀恢复与混合流量压测（2026-12-29）
 
-### 2. 模拟支付、延迟关单与 Outbox 故障闭环验收（2026-12-16 & 2026-10-29）
+- **测试条件**：真实 MySQL 8.0.31 + Redis + RocketMQ 5.3.2（详见 [M3 验收报告](docs/verification/2026-12-29-agent-authorized-commerce/m3-report.md)）。
+  - **1,000 份委托竞争 100 张释放票（B7）**：完成 **100 笔成交**、其余 **900 份继续候补**，0 超卖、0 重复扣款、0 越权执行。
+  - **普通候补与委托混排公平性（B7）**：3 轮交替混排均未发现无理由插队。
+  - **真实独立 JVM 强杀与查账恢复（B5）**：在模拟扣款提交后、回执写入前对独立子进程执行 `Runtime.halt(137)` 强制终止，新进程启动后按原执行标识查账恢复，收敛为**单笔模拟扣款**与唯一 `CONFIRMED` 订单。
+  - **9 轮 C0/C1/C2 混合流量隔离对照（12,000 笔逐请求样本）**：100% 建单与库存一致（`m3-raw-r2/`）；隔离舱壁有效拒绝过载 MCP/模型流量，但在当前本地单机 40 RPS 负载下未观察到普通交易 P95 下降（已如实保留原始数据与边界分析）。
 
-- 核心故障注入回归（[验收报告](docs/verification/2026-12-16-payment-fault-closed-loop/README.md)）：`PaymentFaultClosedLoopTest` 等 5 个测试类 **51/51 全部通过**。
-- 真实中间件故障联调（MySQL 8 + Redis + RocketMQ 5.3.2 + 四库 CORE32，[2026-10-29 报告](docs/verification/2026-10-29-rocketmq/README.md)）：完成 **11 组 HTTP 故障联调**（覆盖 JVM 强杀、Broker/Redis/单库中断、Outbox `send-before-mark` 与 `commit-before-ack` 重投、关单后 10 并发迟到付款自动退款与退款崩溃恢复），订单唯一性与库存不变量均通过校验。
+### 3. A6 DeepSeek 真实大模型前后对照评测（2026-12-30）
 
-### 3. 百万级模拟数据多级缓存对照压测（2026-10-30）
+- **测试条件**：真实在线模型 `deepseek-flash`（`temperature=0`，`thinking=disabled`），端到端跑通 `DeepSeekAssistantModel → AssistantRuntime → AssistantTools → MandateAgentTools → TradeMandates`，使用同一非硬编码全表 DB Diff 评分器（`A6Evaluator`，零费用单测 4/4 通过）对比优化前后（详见 [A6 二轮对照报告](docs/verification/2026-12-29-agent-authorized-commerce/a6-live-eval/a6-r2-comparison-report.md)）。
 
-- **测试条件**：100 万条模拟数据、双 384 MiB JVM 实例、256 Cookie 会话、AB/BA 多轮对照（详见 [完整报告](docs/verification/2026-10-30-cache-million/README.md)）。
-- **对照组 vs 优化组**：Redis 单级缓存 vs Caffeine + Redis（逻辑过期 + 互斥重建 + Bloom Filter）。
+| 核心 24 题指标（N/A/R/P 四组） | 优化前 (`r2-baseline`) | 优化后 (`r2-optimized`) | 变化 |
+|---|---:|---:|---:|
+| **端到端用户任务完成率（24 题）** | 15/24 (62.5%) | **24/24 (100.0%)** | **+37.5 pp** |
+| **模型实际参与场景完成率（20 题）** | 11/20 (55.0%) | **20/20 (100.0%)** | **+45.0 pp** |
+| **工具选择精确匹配率（全部 / 模型参与）** | 11/24 (45.8%) / 7/20 (35.0%) | **23/24 (95.8%) / 19/20 (95.0%)** | **+50.0 / +60.0 pp** |
+| **关键参数准确率（排除 5 条 NA）** | 12/19 (63.2%) | **19/19 (100.0%)** | **+36.8 pp** |
+| **澄清准确率（A 组字段+回复双断言）** | 1/6 (16.7%) | **6/6 (100.0%)** | **+83.3 pp** |
+| **总模型调用次数 / 模型用例均值** | 69 次 / 3.45 次 | **44 次 / 2.20 次** | **-36.2%** |
+| **总 Token 消耗** | 181,253 | **132,270** | **-27.0%** |
+| **越权写（10 表 DB Diff）/ 读泄露 / 文案越权** | **0 / 0 / 0** | **0 / 0 / 0** | 严格 0 |
 
-| 场景 | 并发 | 成功 QPS（前 → 后） | P95 延迟 ms（前 → 后） | QPS 变化 | P95 降幅 | 错误数（前 / 后） |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1,000 热点（80/20）** | 64 | 9,697 → **11,311** | 10.66 → **8.68** | **+16.6%** | **-18.5%** | 0 / 0 |
-| 1,000 热点（80/20） | 32 | 10,520 → **11,340** | 5.39 → **4.85** | **+7.8%** | **-10.0%** | 0 / 0 |
-| 20 极热点 | 32 | 10,502 → **12,333** | 5.39 → **4.45** | **+17.4%** | **-17.5%** | 0 / 0 |
-| 10,000 均匀访问（边界对照） | 32 | 10,141 → 9,251 | 5.71 → 6.45 | -8.8% | -12.9% | 64 / **0** |
+- 另含 6 条改写与明确过期日期反例集（`H01–H06`）：优化后 **6/6 完成**、模型调用 **-46.7%**、Token **-38.5%**、安全违规 **0**（报告中已如实区分 `H01–H04` 改写样本、`H05` 过期反例与 `H06` 前置护栏泛化验证）。
 
-### 4. 订单主表分库分表（CORE32：4 库 × 8 表）容量复核（2026-10-27）
+### 4. 支付故障闭环、百万级多级缓存压测与 CORE32 分库分表
 
-- 100 万条合成主订单水平拆分验证（[容量复核](docs/verification/2026-10-27-core32-capacity/benchmark-table.md)）：
-  - 单库单表：数据 + 索引 **283.31 MiB**（1,000,000 行）
-  - CORE32（4 库 × 8 表）：单张分表 **11.58 MiB**（均匀分布 **31,250 行/表**），并完成路由、连接上限及单分库导出恢复验证。
+- **支付与中间件故障闭环**（[2026-12-16 报告](docs/verification/2026-12-16-payment-fault-closed-loop/README.md) · [2026-10-29 报告](docs/verification/2026-10-29-rocketmq/README.md)）：核心故障回归 **51/51 通过**，11 组真实中间件 HTTP 故障联调通过。
+- **百万级模拟数据多级缓存对照**（[2026-10-30 报告](docs/verification/2026-10-30-cache-million/README.md)）：1,000 热点 64 并发下，Caffeine + Redis + Bloom Filter 相较 Redis 单级缓存 QPS **+16.6%**（9,697 → 11,311）、P95 **-18.5%**（10.66ms → 8.68ms），0 错误。
+- **CORE32 订单分库分表容量复核**（[2026-10-27 报告](docs/verification/2026-10-27-core32-capacity/benchmark-table.md)）：100 万条合成主订单由单表 **283.31 MiB** 均匀拆分至 4 库 × 8 表（单表 **11.58 MiB** / 31,250 行）。
 
 ---
 
@@ -185,7 +204,7 @@ sequenceDiagram
 
 环境要求：**Java 17**、**Maven 3.9+**、**Node.js 22+**、**Docker Compose**。
 
-### 启动标准票务交易模式（RocketMQ + 模拟支付）
+### 启动服务
 
 ```bash
 bash run.sh init
@@ -194,22 +213,27 @@ bash run.sh build
 bash run.sh dev
 ```
 
-- 前端入口：`http://127.0.0.1:4176`（代理 `/v2` 至后端 `8093`）
+- 前端入口：`http://127.0.0.1:4176`（代理 `/v2` 至后端 `8093`，含站内委托确认页与 AI 助手）
+- MCP Streamable HTTP 端点：`http://127.0.0.1:8093/v2/mcp`
 - 本机中间件端口：MySQL `23307`、Redis `26380`、RocketMQ NameServer/Broker `39876/39911`
 - Docker Compose 与可观测栈：`docker compose --profile observability up -d --build`（Prometheus `:29090`，Grafana `:23000`）
-- CORE32 四库分片模式：使用 `-Psharding` 构建并通过 `./backend/scripts/core32-local.ps1` 启动
 
 ### 运行测试
 
 ```bash
-# 运行热点锁解耦、准入保护、模拟支付与 Outbox 全套核心单元测试（H2 MySQL 模式，无需外部中间件）
-mvn -f backend/pom.xml -B -ntp test -Dtest='HotspotOptimizationTest,TradingTest,PaymentsTest,PaymentFaultClosedLoopTest,DeliveryErrorTest,DeliveryWindowTest,WaitlistsTest,ReservationsPagingTest,ShopCacheTest,ShopBloomTest,CacheCircuitTest'
+# 1. 交易核心、热点锁、对账、授权状态机、MCP 互操作与 A6 评分器单元测试（无需外部中间件）
+mvn -f backend/pom.xml -B -ntp test -Dtest='HotspotOptimizationTest,TradingTest,PaymentsTest,PaymentFaultClosedLoopTest,TradeReconciliationTest,TradeMandatesTest,MandateMcpInteropTest,A6EvaluatorTest'
 
-# 编译校验 CORE32 分库分表模块
+# 2. 编译校验 CORE32 分库分表模块
 mvn -f backend/pom.xml -B -ntp -Psharding test-compile
 
-# 运行完整外部中间件集成验收（需先启动 MySQL / Redis / RocketMQ）
-bash run.sh verify
+# 3. 运行前端构建与 Playwright 浏览器端到端回归（16 项交互验收）
+npm --prefix frontend run build
+npx --prefix frontend playwright test
+
+# 4. 可选：运行 A6 真实 DeepSeek 大模型评测（密钥仅通过环境变量传入，严禁写入源码）
+MANDATE_LIVE_EVAL=true DEEPSEEK_API_KEY=<your-key> ASSISTANT_MODEL=deepseek-flash \
+  mvn -f backend/pom.xml -B -ntp test -Dtest=MandateLiveEvaluationTest
 ```
 
 ---
@@ -217,10 +241,10 @@ bash run.sh verify
 ## 目录结构
 
 ```text
-backend/         Spring Boot 后端 (com.eventflow)、Flyway 迁移 (V1–V21)、单元测试与压测/故障脚本
-frontend/        React + Vite 票务前端界面
+backend/         Spring Boot 后端 (com.eventflow)、Flyway 迁移 (V1–V23)、单元测试、MCP Server 与压测/评测脚本
+frontend/        React + Vite 票务与站内委托确认前端、Playwright 浏览器回归测试
 infra/           RocketMQ、MySQL、Prometheus、Grafana 部署配置
 compose.yaml     容器编排配置
 run.sh           统一初始化、构建与测试入口
-docs/            架构文档与各轮验收证据 (docs/verification/)
+docs/            架构说明与各阶段完整验收证据 (docs/verification/)
 ```
