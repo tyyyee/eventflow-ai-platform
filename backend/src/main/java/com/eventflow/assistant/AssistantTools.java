@@ -138,7 +138,7 @@ public class AssistantTools {
                 fields(args,Set.of("fields"));JsonNode requested=args.path("fields");
                 if(!requested.isArray()||requested.isEmpty()||requested.size()>4)throw new Problem(400,"ASSISTANT_INVALID_ARGUMENTS");
                 List<String> missing=new ArrayList<>();for(JsonNode f:requested) {
-                    if(!f.isTextual()||!Set.of("time","budget","campus","activity","goal").contains(f.asText()))throw new Problem(400,"ASSISTANT_INVALID_ARGUMENTS");missing.add(f.asText());
+                    if(!f.isTextual()||!Set.of("time","budget","campus","activity","goal","mandateDeadline","authorizationId").contains(f.asText()))throw new Problem(400,"ASSISTANT_INVALID_ARGUMENTS");missing.add(f.asText());
                 }
                 cp.missing=missing;cp.view="CLARIFY";return json.valueToTree(Map.of("fields",missing));
             }

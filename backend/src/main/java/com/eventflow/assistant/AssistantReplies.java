@@ -9,10 +9,16 @@ public final class AssistantReplies {
     public static Reply render(Checkpoint cp,Instant now) {
         if(cp.view.startsWith("MANDATE_")&&cp.mandateResult!=null) {
             String notice=cp.mandateResult.path("notice").asText("");
+            String errCode=cp.mandateResult.path("error").asText("");
             String text=switch(cp.view) {
                 case "MANDATE_PREVIEW" -> notice.isBlank()?"已按当前活动信息生成只读预览，未锁票也不承诺保价。":notice;
                 case "MANDATE_DRAFT" -> notice.isBlank()?"已生成待确认委托草稿，尚未入队或扣款，请本人前往站内确认页核对后确认。":notice;
                 case "MANDATE_CANCEL" -> notice.isBlank()?"撤销委托需要本人在站内确认页操作，当前尚未撤销。":notice;
+                case "MANDATE_CONFLICT" -> switch(errCode) {
+                    case "IDEMPOTENCY_CONFLICT" -> "该请求编号已关联不同参数的委托草稿（IDEMPOTENCY_CONFLICT），原草稿未修改。请保留原参数重试或发起新请求。";
+                    case "MANDATE_EXISTS" -> "当前活动已存在进行中的委托草稿或授权（MANDATE_EXISTS），未重复创建。请前往站内委托页查看或先撤销原委托。";
+                    default -> "当前委托请求与已有记录存在冲突，未修改原委托，请前往站内委托页核实。";
+                };
                 default -> notice.isBlank()?"已查询本人委托及模拟支付/退款状态。":notice;
             };
             List<String> sources=new ArrayList<>();
@@ -43,7 +49,7 @@ public final class AssistantReplies {
             case "RULES" -> "以下是平台及所选活动已发布的规则。未列出的退改、入场细节暂无法确认，请咨询活动主办方。";
             case "ORDERS" -> cp.orders.isEmpty()?"暂未查到符合条件的本人抢票记录。可以打开票夹核实，或提供具体请求编号。":"以下是本人抢票记录的查询结果。请求受理、订单创建与支付确认分别展示，付款及退款请以付款记录为准。";
             case "UNSUPPORTED" -> cp.localEnabled?"我可以帮你找店、比较商家、查本人优惠券和订单、解释规则。领券、付款或取消需要你在对应页面确认；其他账号的私有记录不能查询。":"我可以帮你找活动、查余票、解释规则和查看本人订单。购票、付款或取消请前往活动详情及我的票夹确认操作。";
-            default -> "请补充"+(cp.missing.isEmpty()?(cp.localEnabled?"想找哪类店、预算多少，或遇到什么问题":"想找什么活动，或想查询哪笔订单"):String.join("、",cp.missing.stream().map(f->switch(f){case "time"->"参加时间";case "budget"->"预算";case "campus"->"校区";case "activity"->"具体活动（可说第几个）";default->"需要查询的内容";}).toList()))+"，我再继续查询。";
+            default -> "请补充"+(cp.missing.isEmpty()?(cp.localEnabled?"想找哪类店、预算多少，或遇到什么问题":"想找什么活动，或想查询哪笔订单"):String.join("、",cp.missing.stream().map(f->switch(f){case "time"->"参加时间";case "mandateDeadline"->"委托截止时间（含具体日期与时区）";case "authorizationId"->"委托授权编号";case "budget"->"预算";case "campus"->"校区";case "activity"->"具体活动（可说第几个）";default->"需要查询的内容";}).toList()))+"，我再继续查询。";
         };
         if(cp.view.equals("DETAIL")&&!cp.activities.isEmpty()&&cp.state.criteria.maxPriceCents!=null&&cp.activities.get(0).priceCents()>cp.state.criteria.maxPriceCents)
             text+=" 注意：当前价格已超过你设置的预算。";

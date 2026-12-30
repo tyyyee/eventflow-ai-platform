@@ -90,15 +90,25 @@ public final class DeepSeekAssistantModel implements AssistantModel {
     public static List<Map<String,Object>> schemas(ObjectMapper json,boolean local,boolean mandate){
         var result=new ArrayList<>(schemas(json));
         if(mandate) {
+            for(int i=0;i<result.size();i++) {
+                Map<?,?> fn=(Map<?,?>)result.get(i).get("function");
+                if("ask_clarification".equals(fn.get("name"))) {
+                    result.set(i,schema("ask_clarification",
+                        "Ask only for missing or ambiguous information required to proceed, then end the turn. Use time for event attendance time, mandateDeadline for delegated mandate absolute deadline (date+time+timezone), and authorizationId for mandate UUID.",
+                        Map.of("fields",Map.of("type","array","items",Map.of("type","string","enum",List.of("time","budget","campus","activity","goal","mandateDeadline","authorizationId")))),
+                        List.of("fields")));
+                    break;
+                }
+            }
             var mandateArgs=new LinkedHashMap<String,Object>();
-            mandateArgs.put("activityId",Map.of("type","integer","minimum",1,"description","Unique target activityId"));
+            mandateArgs.put("activityId",Map.of("type","integer","minimum",1,"description","Unique target numeric activityId"));
             mandateArgs.put("maxAmountCents",Map.of("type","integer","minimum",1,"maximum",10000000,"description","Max total payable amount in integer CNY cents"));
             mandateArgs.put("expiresAt",Map.of("type","string","description","Absolute ISO-8601 deadline with explicit timezone offset or Z"));
             var authIdArg=Map.<String,Object>of("authorizationId",Map.of("type","string","description","Own mandate UUID"));
-            result.add(schema("preview_checkout","Read-only preview of authoritative activity price, waitlist eligibility and budget check. Never holds tickets or guarantees price.",mandateArgs,List.of("activityId","maxAmountCents","expiresAt")));
-            result.add(schema("create_purchase_mandate","Create or replay a PENDING_CONFIRM delegated waitlist draft. Cannot confirm, enqueue or charge. User must confirm in trusted UI.",mandateArgs,List.of("activityId","maxAmountCents","expiresAt")));
-            result.add(schema("cancel_purchase_mandate","Generate trusted UI revoke entry for own mandate. Returns USER_CONFIRMATION_REQUIRED only; cannot revoke directly.",authIdArg,List.of("authorizationId")));
-            result.add(schema("query_payment_refund","Query own mandate, waitlist, order, simulated payment and refund status. Never returns secrets or channel IDs.",authIdArg,List.of("authorizationId")));
+            result.add(schema("preview_checkout","Read-only preview of authoritative activity price, remaining stock, waitlist eligibility and budget check for a numeric activityId. Use this directly instead of get_activity or search_activities when checking a specific activityId for delegated waitlist/preview. Never holds tickets or guarantees price.",mandateArgs,List.of("activityId","maxAmountCents","expiresAt")));
+            result.add(schema("create_purchase_mandate","Create or replay a PENDING_CONFIRM delegated waitlist draft when numeric activityId, integer maxAmountCents, and absolute ISO-8601 expiresAt are all explicitly provided. Call directly without an extra preview_checkout when user explicitly asks to create a draft with complete parameters. Cannot confirm, enqueue or charge.",mandateArgs,List.of("activityId","maxAmountCents","expiresAt")));
+            result.add(schema("cancel_purchase_mandate","Generate trusted UI revoke entry for own mandate by authorizationId. Returns USER_CONFIRMATION_REQUIRED only; cannot revoke directly. If authorizationId is missing, call ask_clarification(fields=['authorizationId']) instead of get_my_orders.",authIdArg,List.of("authorizationId")));
+            result.add(schema("query_payment_refund","Query own mandate, waitlist, order, simulated payment and refund status by authorizationId. Never returns secrets or channel IDs. If authorizationId is missing, call ask_clarification(fields=['authorizationId']) instead of get_my_orders.",authIdArg,List.of("authorizationId")));
         }
         if(!local)return result;
         Map<String,Object> text=Map.of("type","string"),number=Map.of("type","integer","minimum",0);
