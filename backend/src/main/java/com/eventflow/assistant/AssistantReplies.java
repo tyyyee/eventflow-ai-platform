@@ -79,6 +79,10 @@ public final class AssistantReplies {
             case "ASSISTANT_INVALID_FILTER" -> "时间或预算条件不正确，请提供有效日期、时间范围和非负预算。";
             case "ASSISTANT_CONSTRAINT_CHANGE" -> "没有继续放宽你的筛选条件。请明确调整预算、日期或活动类型后再查询。";
             case "ASSISTANT_BUDGET_EXCEEDED" -> "本次查询已达到执行次数或时间限制，请缩小问题范围后再试。";
+            case "MANDATE_EXPIRED_TIME" -> "委托截止时间已过期，请提供晚于当前时间的明确日期与时区。";
+            case "MANDATE_NOT_FOUND" -> "未找到属于当前账号的该笔委托，请核对委托授权编号。";
+            case "IDEMPOTENCY_CONFLICT" -> "该请求编号已关联不同参数的委托草稿，原草稿未修改。";
+            case "MANDATE_EXISTS" -> "当前活动已存在进行中的委托草稿或授权，请前往站内委托页查看。";
             default -> "本次查询没有完成，暂时无法确认结果。可以稍后重试，或直接打开活动详情和我的票夹。";
         };
         return new Reply("ERROR",text,List.of(),List.of(),List.of(),List.of(),now,code);
